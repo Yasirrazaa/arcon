@@ -26,6 +26,14 @@ otelEndpoint: ""         # OTEL_EXPORTER_OTLP_ENDPOINT (Cloud Trace/collector)
 
 # Upstream default for agents registered without one.
 upstreamBaseUrl: ""
+upstreamModel: ""
+
+# Request-body ceiling (bytes) enforced before parsing/identity checks.
+maxBodyBytes: 1048576
+
+# Governance stores on /data (set tenantDb to enable fail-closed isolation).
+tenantDb: ""
+killswitchDb: ""
 
 # Enforce HMAC-signed requests in server mode.
 requireSigned: "1"

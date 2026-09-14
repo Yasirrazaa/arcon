@@ -66,7 +66,13 @@ def test_deployment_wiring_matches_server_env():
         assert f"name: {required}" in text
     assert "ARCHON_DATABASE_URL" in text  # enterprise Postgres wiring present
     assert "livenessProbe" in text and "/healthz" in text
-    assert "readinessProbe" in text and "/healthz" in text
+    # Readiness must be dependency-aware, not a second liveness probe.
+    assert "readinessProbe" in text and "/readyz" in text
+    # Secrets come from a Secret resource, never plaintext values.
+    assert "secretKeyRef" in text
+    for secret_key in ("metrics-token", "upstream-api-key"):
+        assert f"key: {secret_key}" in text
+    assert "ARCHON_MAX_BODY_BYTES" in text
     assert "containerPort: 8080" in text
     assert "securityContext:" in text  # non-root enforcement wired from values
     assert "mountPath: /data" in text

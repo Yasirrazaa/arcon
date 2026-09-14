@@ -46,6 +46,30 @@ spec:
               value: {{ .Values.upstreamBaseUrl | quote }}
             - name: ARCHON_REQUIRE_SIGNED
               value: {{ .Values.requireSigned | quote }}
+            - name: ARCHON_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "archon-armor.fullname" . }}-secrets
+                  key: metrics-token
+                  optional: true
+            - name: ARCHON_UPSTREAM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "archon-armor.fullname" . }}-secrets
+                  key: upstream-api-key
+                  optional: true
+            - name: ARCHON_UPSTREAM_MODEL
+              value: {{ .Values.upstreamModel | quote }}
+            - name: ARCHON_MAX_BODY_BYTES
+              value: {{ .Values.maxBodyBytes | quote }}
+            {{- if .Values.tenantDb }}
+            - name: ARCHON_TENANT_DB
+              value: {{ .Values.tenantDb | quote }}
+            {{- end }}
+            {{- if .Values.killswitchDb }}
+            - name: ARCHON_KILLSWITCH_DB
+              value: {{ .Values.killswitchDb | quote }}
+            {{- end }}
             {{- if .Values.databaseUrl }}
             - name: ARCHON_DATABASE_URL
               value: {{ .Values.databaseUrl | quote }}
@@ -69,10 +93,11 @@ spec:
             periodSeconds: 10
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             initialDelaySeconds: 2
             periodSeconds: 5
+            failureThreshold: 3
       volumes:
         - name: data
           emptyDir: {}
