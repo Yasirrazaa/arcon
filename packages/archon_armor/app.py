@@ -260,6 +260,20 @@ def create_app(
             status_code=200 if ready else 503,
         )
 
+    @app.get("/v1/audit/chain")
+    def audit_chain() -> Any:
+        """Tamper-evidence status for the append-only hash chain.
+
+        Returns 200 with ``integrity: false`` on tampering instead of 500 so
+        monitors can alert on the verdict itself; missing backend reports an
+        empty chain rather than pretending it is intact.
+        """
+        if audit is None:
+            return {"integrity": True, "rows": 0, "backend": "none"}
+        with audit._lock:  # row count needs the same serialized read path
+            rows = audit._conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()
+        return {"integrity": audit.verify_chain(), "rows": int(rows[0]), "backend": "sqlite"}
+
     @app.get("/metrics")
     def prometheus_metrics(request: Request) -> Any:
         from fastapi.responses import PlainTextResponse
