@@ -143,6 +143,7 @@ def create_app(
     oidc_verifier=None,
     require_tenant: bool = True,
     allow_insecure_scim: bool = False,
+    metrics_token: str | None = None,
     tool_rail: ToolCallRail | None = None,
     reminders: list | None = None,
 ) -> FastAPI:
@@ -183,9 +184,20 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/metrics")
-    def prometheus_metrics() -> Any:
+    def prometheus_metrics(request: Request) -> Any:
         from fastapi.responses import PlainTextResponse
 
+        # Opt-in bearer gate: agent ids are customer identifiers, so operators
+        # can require ARCHON_METRICS_TOKEN for scraping. Default None keeps
+        # local/dev scraping open (backwards compatible).
+        if metrics_token:
+            import hmac as _hmac
+
+            supplied = _bearer_token(request.headers.get("authorization"))
+            if not supplied or not _hmac.compare_digest(supplied, metrics_token):
+                return JSONResponse(
+                    {"error": {"message": "Unauthorized"}}, status_code=401
+                )
         return PlainTextResponse(metrics.render(), media_type="text/plain; version=0.0.4")
 
     @app.post("/v1/chat/completions")
