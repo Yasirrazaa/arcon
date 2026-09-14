@@ -8,7 +8,16 @@ Wires a production-shaped app from environment variables:
     ARCHON_OTEL_EXPORTER      none|memory|otlp    (default none)
     OTEL_EXPORTER_OTLP_ENDPOINT  collector URL for otlp mode (e.g. Cloud Trace)
     ARCHON_UPSTREAM_BASE_URL  default upstream for agents registered without one
+    ARCHON_UPSTREAM_API_KEY   bearer key forwarded to the upstream LLM
+    ARCHON_UPSTREAM_MODEL     default model when the client omits it
     ARCHON_REQUIRE_SIGNED     "1" enforces HMAC-signed requests (default on)
+    ARCHON_METRICS_TOKEN      when set, /metrics requires Authorization: Bearer
+    ARCHON_TENANT_DB          when set, wires TenantStore (fail-closed isolation)
+    ARCHON_KILLSWITCH_DB      when set, wires KillSwitch (revoked agents -> 503)
+    ARCHON_SCIM_DB            when set, mounts SCIM /scim/v2 (needs OIDC verifier)
+    ARCHON_OIDC_ISSUER_URL / ARCHON_OIDC_CLIENT_ID
+                              OIDC verifier for SCIM (RS256 JWKS)
+    ARCHON_ALLOW_INSECURE_SCIM=1  explicit local-dev opt-in for unauthenticated SCIM
 
 Run: uvicorn archon_armor.server:app --host 0.0.0.0 --port 8080
 """
@@ -27,6 +36,34 @@ from archon_core.security.authn import HmacVerifier, NonceStore
 from archon_core.security.ratelimit import TokenBucketRateLimiter
 
 from archon_armor.upstream import HTTPOpenAIUpstream
+
+
+def _truthy(value: str) -> bool:
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+class _KeyedUpstream(HTTPOpenAIUpstream):
+    """HTTPOpenAIUpstream with a default bearer key + default model.
+
+    Per-agent overrides still win: app.py reads
+    ``card.policy.extra["upstream_api_key"]`` first and only falls back to the
+    server default wired here. The model default fills payloads that omit it.
+    """
+
+    def __init__(
+        self, api_key: str = "", model: str = "",
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        super().__init__(timeout_seconds=timeout_seconds)
+        self._api_key = api_key
+        self._model = model
+
+    async def complete(
+        self, payload: dict, base_url: str, api_key: str | None = None
+    ) -> dict:
+        if self._model and not payload.get("model"):
+            payload = {**payload, "model": self._model}
+        return await super().complete(payload, base_url, api_key or self._api_key or None)
 
 
 def build_app():
@@ -53,16 +90,76 @@ def build_app():
     rate_limiter = TokenBucketRateLimiter(capacity=60, refill_per_second=10)
     audit = SqliteAuditTrail(audit_path)
 
+    # --- kill switch (revocation enforced on chat + battle creation) -------
+    kill_switch = None
+    killswitch_db = os.environ.get("ARCHON_KILLSWITCH_DB", "")
+    if killswitch_db:
+        from archon_core.security.killswitch import KillSwitch
+
+        kill_switch = KillSwitch(store_path=killswitch_db)
+
+    # --- multi-tenancy (fail-closed; see create_app.require_tenant) --------
+    tenant_store = None
+    tenant_db = os.environ.get("ARCHON_TENANT_DB", "")
+    if tenant_db:
+        from archon_core.security.tenancy import TenantStore
+
+        tenant_store = TenantStore(tenant_db)
+
+    # --- SCIM provisioning (OIDC-gated; refuses allow-all by default) ------
+    scim_store = None
+    oidc_verifier = None
+    scim_db = os.environ.get("ARCHON_SCIM_DB", "")
+    if scim_db:
+        from archon_core.security.scim import ScimUserStore
+
+        scim_store = ScimUserStore(scim_db)
+        issuer = os.environ.get("ARCHON_OIDC_ISSUER_URL", "")
+        client_id = os.environ.get("ARCHON_OIDC_CLIENT_ID", "")
+        if issuer and client_id:
+            from archon_core.security.sso import OidcConfig, OidcVerifier
+
+            oidc_verifier = OidcVerifier(OidcConfig(issuer_url=issuer, client_id=client_id))
+    allow_insecure_scim = _truthy(os.environ.get("ARCHON_ALLOW_INSECURE_SCIM", ""))
+
+    upstream = _KeyedUpstream(
+        api_key=os.environ.get("ARCHON_UPSTREAM_API_KEY", ""),
+        model=os.environ.get("ARCHON_UPSTREAM_MODEL", ""),
+    )
+
     from archon_armor.app import create_app
 
-    return create_app(
+    app = create_app(
         registry=registry,
-        upstream=HTTPOpenAIUpstream(),
+        upstream=upstream,
         tracer=tracer,
         identity=identity,
         rate_limiter=rate_limiter,
         audit=audit,
+        kill_switch=kill_switch,
+        tenant_store=tenant_store,
+        scim_store=scim_store,
+        oidc_verifier=oidc_verifier,
+        allow_insecure_scim=allow_insecure_scim,
+        metrics_token=os.environ.get("ARCHON_METRICS_TOKEN", "") or None,
     )
+    # Server-side fallback when the agent card carries no upstream URL.
+    default_upstream = os.environ.get("ARCHON_UPSTREAM_BASE_URL", "")
+    if default_upstream:
+        from archon_core.registry.base import SecurityPolicy as _Policy
+
+        _orig_get = registry.get
+
+        def _get_with_default(agent_id: str):
+            card = _orig_get(agent_id)
+            if not card.policy.upstream_base_url:
+                card.policy = _Policy(
+                    **{**card.policy.__dict__, "upstream_base_url": default_upstream}
+                )
+            return card
+
+        registry.get = _get_with_default  # type: ignore[method-assign]
+    return app
 
 
 # Module-level app for `uvicorn archon_armor.server:app`
