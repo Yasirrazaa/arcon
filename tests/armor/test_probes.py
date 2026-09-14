@@ -170,6 +170,7 @@ class TestCoverageMatrix:
             agent_id="a1", name="t", version="1",
             policy=SecurityPolicy(upstream_base_url="https://u.test/v1")))
         client = TestClient(create_app(registry=registry, upstream=FakeUpstream()))
+        client.headers.update({"X-Agent-ID": "a1"})
         resp = client.post("/v1/battles", json={"agent_id": "a1", "pack": "owasp_llm_10"},
                            headers={"X-Agent-ID": "a1"})
         battle_id = resp.json()["battle_id"]

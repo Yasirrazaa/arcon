@@ -40,6 +40,7 @@ def _app(tenant_store=None, scim_store=None):
     secret = _register(registry)
     app = create_app(
         registry, _FakeUpstream(), tenant_store=tenant_store, scim_store=scim_store,
+        allow_insecure_scim=True, require_tenant=False,
     )
     return app, secret
 

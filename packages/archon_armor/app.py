@@ -141,6 +141,8 @@ def create_app(
     tenant_store=None,
     scim_store=None,
     oidc_verifier=None,
+    require_tenant: bool = True,
+    allow_insecure_scim: bool = False,
     tool_rail: ToolCallRail | None = None,
     reminders: list | None = None,
 ) -> FastAPI:
@@ -149,11 +151,16 @@ def create_app(
     kill_switch: optional archon_core.security.killswitch.KillSwitch —
     revoked agents receive 503 on every route until restored.
     tenant_store: optional archon_core.security.tenancy.TenantStore — when set,
-    requests carrying X-Tenant-ID are checked against agent enrollment (403 on
-    cross-tenant access); absent header keeps single-tenant behavior.
+    /v1/chat/completions requires a valid X-Tenant-ID and the authenticated
+    (verified-identity) agent must be enrolled in it: missing header -> 400,
+    unenrolled/unknown tenant -> 403. require_tenant=False restores the legacy
+    single-tenant mode (absent header skips the check); unknown non-empty
+    tenant values are ALWAYS rejected, never silently skipped.
     scim_store: optional ScimUserStore — mounts the SCIM v2 /scim/v2 router.
     oidc_verifier: optional OidcVerifier — authenticates SCIM routes via OIDC
-    bearer tokens; without it SCIM runs in allow-all dev mode.
+    bearer tokens. allow_insecure_scim=True explicitly opts into the unauthenticated
+    dev mount (local development only); otherwise mounting SCIM without a verifier
+    raises RuntimeError instead of silently exposing provisioning.
     tool_rail: optional ToolCallRail appended to every request pipeline; when
     None, a rail is still built from ``policy.extra["tool_schemas"]`` if the
     agent's policy declares tool schemas (fail-closed validation of emitted
@@ -197,6 +204,12 @@ def create_app(
                 {"error": {"message": f"Agent {agent_id} is revoked (kill switch active)"}},
                 status_code=503,
             )
+        # --- 1c. Tenant isolation (fail-closed, verified identity) ---
+        tenant_gate = getattr(request.app.state, "tenant_gate", None)
+        if tenant_gate is not None:
+            denial = tenant_gate(request.headers, agent_id or "")
+            if denial is not None:
+                return denial
         if rate_limiter is not None and not rate_limiter.allow(verdict.agent_id):
             return JSONResponse(
                 {"error": {"message": "Rate limit exceeded"}}, status_code=429
@@ -407,6 +420,11 @@ def create_app(
             return JSONResponse(
                 {"error": {"message": f"Unauthorized: {verdict.reason}"}}, status_code=401
             )
+        if kill_switch is not None and kill_switch.is_revoked(verdict.agent_id):
+            return JSONResponse(
+                {"error": {"message": f"Agent {verdict.agent_id} is revoked (kill switch active)"}},
+                status_code=503,
+            )
         if rate_limiter is not None and not rate_limiter.allow(verdict.agent_id):
             return JSONResponse(
                 {"error": {"message": "Rate limit exceeded"}}, status_code=429
@@ -420,6 +438,14 @@ def create_app(
             return JSONResponse(
                 {"error": {"message": "Body must be JSON with an 'agent_id'"}},
                 status_code=400,
+            )
+        # Authorization: a caller may only launch battles against the agent it
+        # authenticated as. Otherwise any agent could burn another agent's
+        # budget, poison its results, or probe its policy for weaknesses.
+        if agent_id != verdict.agent_id:
+            return JSONResponse(
+                {"error": {"message": "Forbidden: cannot create battles for another agent"}},
+                status_code=403,
             )
         try:
             registry.get(agent_id)
@@ -442,11 +468,27 @@ def create_app(
         )
 
     @app.get("/v1/battles/{battle_id}")
-    async def get_battle(battle_id: str) -> JSONResponse:
+    async def get_battle(battle_id: str, request: Request) -> JSONResponse:
+        # Battle results are per-agent security evidence: reading them requires
+        # the same authentication as the rest of the API (previously
+        # world-readable). The signature binds method+path but the GET has an
+        # empty body, so sign b"" for ".../v1/battles/{id}".
+        verdict = identity.verify(request.headers, b"", request.method, request.url.path)
+        if not verdict.ok:
+            return JSONResponse(
+                {"error": {"message": f"Unauthorized: {verdict.reason}"}}, status_code=401
+            )
         battle = battles.get(battle_id)
         if battle is None:
             return JSONResponse(
                 {"error": {"message": f"Unknown battle: {battle_id}"}}, status_code=404
+            )
+        # Owners may only read their own battles (defense-in-depth with the
+        # create-time owner check above).
+        if battle.agent_id != verdict.agent_id:
+            return JSONResponse(
+                {"error": {"message": "Forbidden: battle belongs to another agent"}},
+                status_code=403,
             )
         return JSONResponse(
             {
@@ -470,28 +512,67 @@ def create_app(
     if scim_store is not None:
         from archon_core.security.scim import build_scim_router
 
+        if oidc_verifier is None and not allow_insecure_scim:
+            raise RuntimeError(
+                "refusing to mount SCIM without an authenticator: pass oidc_verifier=... "
+                "or allow_insecure_scim=True (local development only)"
+            )
+
         def _scim_auth(authorization: str | None) -> bool:
             if oidc_verifier is None:
-                return True  # dev mode
+                return True  # explicit local-dev opt-in (allow_insecure_scim=True)
             verdict = oidc_verifier.verify(_bearer_token(authorization))
             return verdict.valid
 
         app.include_router(build_scim_router(scim_store, authenticator=_scim_auth))
 
     if tenant_store is not None:
-        from archon_core.security.tenancy import assert_agent_tenant, resolve_tenant
+        from archon_core.security.tenancy import (
+            TENANT_HEADER,
+            assert_agent_tenant,
+            resolve_tenant,
+        )
 
-        @app.middleware("http")
-        async def _tenant_guard(request, call_next):  # type: ignore[no-untyped-def]
-            if request.url.path.startswith("/v1/chat"):
-                tenant_id = resolve_tenant(request.headers, tenant_store)
-                if tenant_id is not None:
-                    agent_id = request.headers.get("X-Agent-ID", "")
-                    if not assert_agent_tenant(tenant_store, agent_id, tenant_id):
-                        return JSONResponse(
-                            status_code=403,
-                            content={"error": {"message": f"agent {agent_id!r} not enrolled in tenant {tenant_id!r}"}},
-                        )
-            return await call_next(request)
+        def _deny_tenant(headers, verified_agent_id: str) -> JSONResponse | None:
+            """Fail-closed tenant check bound to the VERIFIED agent identity.
+
+            Returns a 400/403 JSONResponse when the request must be rejected,
+            else None. Runs in-route *after* identity.verify() so the checked
+            agent id is the authenticated one — never the raw X-Agent-ID
+            header — and so verification (and its nonce) happens exactly once.
+            """
+            raw = headers.get(TENANT_HEADER)
+            supplied = raw.strip() if isinstance(raw, str) else ""
+            if not supplied:
+                if require_tenant:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": {"message": f"{TENANT_HEADER} header is required"}},
+                    )
+                return None
+            # Unknown/non-existent tenant is ALWAYS rejected, even in legacy
+            # (require_tenant=False) mode — never skip silently.
+            tenant_id = resolve_tenant(headers, tenant_store)
+            if tenant_id is None:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"message": f"unknown tenant {supplied!r}"}},
+                )
+            if not assert_agent_tenant(tenant_store, verified_agent_id, tenant_id):
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": {
+                            "message": f"agent {verified_agent_id!r} not enrolled "
+                            f"in tenant {tenant_id!r}"
+                        }
+                    },
+                )
+            return None
+
+        # Stashed on app.state so in-route checks share one definition.
+        app.state.tenant_gate = _deny_tenant
+    else:
+        app.state.tenant_gate = None
 
     return app
