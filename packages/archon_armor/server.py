@@ -66,6 +66,22 @@ class _KeyedUpstream(HTTPOpenAIUpstream):
         return await super().complete(payload, base_url, api_key or self._api_key or None)
 
 
+def _max_body_bytes() -> int:
+    """Validated request-body ceiling (fail fast on misconfiguration)."""
+    raw = os.environ.get("ARCHON_MAX_BODY_BYTES", "1048576").strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"ARCHON_MAX_BODY_BYTES must be a positive integer, got {raw!r}"
+        ) from exc
+    if value <= 0:
+        raise ValueError(
+            f"ARCHON_MAX_BODY_BYTES must be a positive integer, got {raw!r}"
+        )
+    return value
+
+
 def build_app():
     registry_path = os.environ.get("ARCHON_REGISTRY_PATH", "/tmp/archon-registry.db")
     audit_path = os.environ.get("ARCHON_AUDIT_PATH", "/tmp/archon-audit.db")
@@ -85,7 +101,17 @@ def build_app():
         base_tracer = JsonlTracer(spans_path)
     tracer = ScrubbingTracer(base_tracer, AttributeScrubber())
     # Signed requests enforced; nonce store closes the within-window replay
-    # gap (clients must send a fresh X-Nonce per request).
+    # gap (clients must send a fresh X-Nonce per request). Unsigned mode is
+    # refused by default: silently serving without authentication would turn
+    # the defense proxy into an open relay.
+    require_signed = os.environ.get("ARCHON_REQUIRE_SIGNED", "1")
+    if not _truthy(require_signed) and not _truthy(
+        os.environ.get("ARCHON_ALLOW_INSECURE_TRANSPORT", "")
+    ):
+        raise RuntimeError(
+            "refusing to serve with ARCHON_REQUIRE_SIGNED=0: pass "
+            "ARCHON_ALLOW_INSECURE_TRANSPORT=1 to explicitly acknowledge the downgrade"
+        )
     identity = HmacVerifier(registry, nonce_store=NonceStore())
     rate_limiter = TokenBucketRateLimiter(capacity=60, refill_per_second=10)
     audit = SqliteAuditTrail(audit_path)
@@ -142,6 +168,7 @@ def build_app():
         oidc_verifier=oidc_verifier,
         allow_insecure_scim=allow_insecure_scim,
         metrics_token=os.environ.get("ARCHON_METRICS_TOKEN", "") or None,
+        max_body_bytes=_max_body_bytes(),
     )
     # Server-side fallback when the agent card carries no upstream URL.
     default_upstream = os.environ.get("ARCHON_UPSTREAM_BASE_URL", "")

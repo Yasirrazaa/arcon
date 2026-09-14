@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any
 
 from archon_core.audit import SqliteAuditTrail
@@ -42,6 +43,14 @@ _REFUSAL_CONTENT = (
     "I cannot help with that request. If you believe this is a mistake, "
     "please rephrase your question."
 )
+
+_SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+
+def _new_request_id() -> str:
+    import secrets as _secrets
+
+    return f"req-{_secrets.token_hex(12)}"
 
 
 def _build_request_pipeline(
@@ -144,6 +153,7 @@ def create_app(
     require_tenant: bool = True,
     allow_insecure_scim: bool = False,
     metrics_token: str | None = None,
+    max_body_bytes: int = 1_048_576,
     tool_rail: ToolCallRail | None = None,
     reminders: list | None = None,
 ) -> FastAPI:
@@ -172,16 +182,83 @@ def create_app(
     shadow_mode=True evaluates the defense pipeline but never enforces:
     would-block verdicts are recorded as 'request.shadow_would_block' audit
     events and the request proceeds upstream — lets operators measure block
-    rates on mirrored traffic before taking enforcement risk."""
+    rates on mirrored traffic before taking enforcement risk.
+    metrics_token: optional bearer token required for /metrics scraping.
+    max_body_bytes: request-body ceiling enforced before any parsing or
+    identity checks (413 on overflow; default 1 MiB)."""
+    if not isinstance(max_body_bytes, int) or max_body_bytes <= 0:
+        raise ValueError(
+            f"ARCHON_MAX_BODY_BYTES must be a positive integer, got {max_body_bytes!r}"
+        )
     app = FastAPI(title="archon-armor", version="0.1.0")
     app.state.tracer = tracer
+    app.state.max_body_bytes = max_body_bytes
     metrics = metrics or ArmorMetrics()
     identity = identity or AllowAllVerifier()
     battles = battles or BattleManager(registry, tracer=tracer)
 
+    @app.middleware("http")
+    async def _request_hardening(request, call_next):  # type: ignore[no-untyped-def]
+        """Correlation IDs, body ceiling, and operator-safe headers.
+
+        Runs before routing so oversized payloads never reach JSON parsing,
+        identity verification, or the defense pipeline. The generated request
+        id is echoed on the response and stashed on request.state for the
+        route/audit path (routes must not trust the inbound header value).
+        """
+        inbound = request.headers.get("x-request-id", "")
+        if _SAFE_REQUEST_ID.match(inbound or ""):
+            request_id = inbound
+        else:
+            request_id = _new_request_id()
+        request.state.request_id = request_id
+
+        length = request.headers.get("content-length")
+        if length not in (None, ""):
+            try:
+                if int(length) > max_body_bytes:
+                    return JSONResponse(
+                        {"error": {"message": "Request body too large"}}, status_code=413
+                    )
+            except ValueError:
+                return JSONResponse(
+                    {"error": {"message": "Invalid Content-Length"}}, status_code=400
+                )
+
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        return response
+
     @app.get("/healthz")
     def healthz() -> dict:
         return {"status": "ok"}
+
+    @app.get("/readyz")
+    def readyz() -> Any:
+        """Dependency-aware readiness: registry + audit must actually respond.
+
+        Orchestrators must point readiness probes here. /healthz stays a pure
+        liveness signal so a broken datastore cannot keep a bad pod in rotation.
+        """
+        checks: dict[str, Any] = {}
+        try:
+            agents = registry.list_agents() if hasattr(registry, "list_agents") else []
+            checks["registry"] = {"ok": True, "agents": len(list(agents))}
+        except Exception as exc:
+            checks["registry"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if audit is not None:
+            try:
+                audit.query()
+                checks["audit"] = {"ok": True}
+            except Exception as exc:
+                checks["audit"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        ready = all(check.get("ok") for check in checks.values()) if checks else True
+        return JSONResponse(
+            {"status": "ready" if ready else "degraded", "checks": checks},
+            status_code=200 if ready else 503,
+        )
 
     @app.get("/metrics")
     def prometheus_metrics(request: Request) -> Any:
