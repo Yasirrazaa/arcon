@@ -113,3 +113,43 @@ class HTTPOpenAIUpstream(LLMUpstream):
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+class KeyedUpstream(HTTPOpenAIUpstream):
+    """HTTPOpenAIUpstream with a default bearer key and default model.
+
+    Per-agent overrides still win: the chat route prefers the agent's own key,
+    falling back to the configured default wired here. The model default fills
+    payloads that omit it.
+    """
+
+    def __init__(
+        self,
+        api_key: str = "",
+        model: str = "",
+        timeout_seconds: float = 60.0,
+        allowed_hosts: tuple[str, ...] = (),
+        allow_private: bool = True,
+    ) -> None:
+        super().__init__(
+            timeout_seconds=timeout_seconds,
+            allowed_hosts=allowed_hosts,
+            allow_private=allow_private,
+        )
+        self._api_key = api_key
+        self._model = model
+
+    @property
+    def api_key(self) -> str:
+        return self._api_key
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    async def complete(
+        self, payload: dict, base_url: str, api_key: str | None = None
+    ) -> dict:
+        if self._model and not payload.get("model"):
+            payload = {**payload, "model": self._model}
+        return await super().complete(payload, base_url, api_key or self._api_key or None)

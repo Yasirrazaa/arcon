@@ -167,16 +167,51 @@ def _run_uvicorn(app, host, port):  # indirection for tests
     uvicorn.run(app, host=host, port=port)
 
 
-def _cmd_serve(args) -> int:
-    registry = SqliteRegistry(args.registry)
-    from archon_core.security.authn import HmacVerifier
+def _default_audit_path(registry_path: str) -> str:
+    """Keep CLI evidence next to the registry it describes."""
+    if registry_path.endswith(".db"):
+        return registry_path[:-3] + "-audit.db"
+    return registry_path + "-audit.db"
 
-    identity = HmacVerifier(registry) if args.require_signed else None
+
+def _cmd_serve(args) -> int:
+    from archon_armor.bootstrap import (
+        apply_default_upstream,
+        build_security_stack,
+        build_upstream,
+    )
+
+    registry = SqliteRegistry(args.registry)
+    env = dict(os.environ)
+    if getattr(args, "upstream_base_url", ""):
+        env["ARCHON_UPSTREAM_BASE_URL"] = args.upstream_base_url
+
+    # Same stack as the container entrypoint (archon_armor.server) — ONE
+    # definition in archon_armor.bootstrap: HMAC identity with a nonce store,
+    # audit trail, rate limiter, governance stores, request limit, scrubbed
+    # telemetry and the upstream SSRF posture. `archon serve` previously wired
+    # only HmacVerifier (and nothing at all without --require-signed), so the
+    # same agent was protected via the container and an open, unrecorded relay
+    # via the CLI.
+    try:
+        stack = build_security_stack(
+            registry,
+            env=env,
+            require_signed=True if args.require_signed else None,
+            allow_unsigned=getattr(args, "allow_unsigned", False),
+            audit_path=os.environ.get("ARCHON_AUDIT_PATH")
+            or _default_audit_path(args.registry),
+        )
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
     app = create_app(
         registry=registry,
-        upstream=_upstream_from_env(args),
-        identity=identity,
+        upstream=build_upstream(stack),
+        **stack.create_app_kwargs(),
     )  # each agent's policy.upstream_base_url selects its upstream
+    apply_default_upstream(registry, stack.upstream_base_url)
     _run_uvicorn(app, host=args.host, port=args.port)
     return 0
 
@@ -272,17 +307,6 @@ def _cmd_kill_switch(args) -> int:
     result = ks.trigger(args.agent)
     print(_json.dumps(result.to_dict(), indent=2))
     return 0
-
-
-def _upstream_from_env(args):
-    from archon_armor.upstream import HTTPOpenAIUpstream
-
-    # Per-agent upstream endpoints live on each AgentCard's SecurityPolicy;
-    # ARCHON_UPSTREAM_API_KEY is used when agents registered without their own key.
-    if not (args.upstream_base_url or os.environ.get("ARCHON_UPSTREAM_BASE_URL") or True):
-        print("error: upstream endpoint missing", file=sys.stderr)
-        raise SystemExit(2)
-    return HTTPOpenAIUpstream()
 
 
 def _live_scan(url: str, probe_tools: list[str] | None = None):
@@ -520,7 +544,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--registry", required=True)
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=8080)
-    p_serve.add_argument("--require-signed", action="store_true", help="enforce HMAC-signed requests")
+    p_serve.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="enforce HMAC-signed requests (default; accepted for compatibility)",
+    )
+    p_serve.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        help=(
+            "serve without request authentication (requires "
+            "ARCHON_ALLOW_INSECURE_TRANSPORT=1)"
+        ),
+    )
     p_serve.add_argument("--upstream-base-url", default="")
     p_serve.set_defaults(func=_cmd_serve)
 
