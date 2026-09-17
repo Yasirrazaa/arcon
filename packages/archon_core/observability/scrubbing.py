@@ -55,3 +55,23 @@ class ScrubbingTracer(Tracer):
 
     def end_span(self, span: Any, attributes=None) -> None:
         self._inner.end_span(span, self._scrubber.scrub(attributes))
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Drain the inner sink if it buffers (no-op for unbuffered tracers).
+
+        Needed so a buffered sink (JsonlTracer) is drained on graceful
+        shutdown via the app's shutdown hook; the decorator must not hide it.
+        """
+        flush = getattr(self._inner, "flush", None)
+        if flush is None:
+            return True
+        try:
+            return bool(flush(timeout))
+        except TypeError:  # inner flush without a timeout parameter
+            flush()
+            return True
+
+    @property
+    def dropped(self) -> int:
+        """Spans shed by the inner sink (0 when it does not track drops)."""
+        return int(getattr(self._inner, "dropped", 0))

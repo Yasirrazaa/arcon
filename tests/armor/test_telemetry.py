@@ -57,6 +57,7 @@ class TestJsonlTracer:
         tracer.end_span(s2)
         tracer.end_span(s1)
 
+        tracer.flush()  # sink is asynchronous: durability is explicit
         lines = path.read_text().strip().splitlines()
         assert len(lines) == 2
         records = [json.loads(line) for line in lines]
@@ -88,5 +89,6 @@ class TestJsonlTracer:
             "model": "m", "messages": [{"role": "user", "content": "hello"}]
         }, headers={"X-Agent-ID": "a1"})
 
+        tracer.flush()  # sink is asynchronous: durability is explicit
         blob = (tmp_path / "spans.jsonl").read_text()
         assert "123-45-6789" not in blob

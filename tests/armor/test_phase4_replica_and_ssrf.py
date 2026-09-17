@@ -127,6 +127,40 @@ class TestUpstreamSSRFGuard:
         assert "not allowed" not in str(exc.value)
 
 
+def _instrument_registry(registry, intervals, lock, delay=0.35):
+    """Record [start, end] for every registry.get, simulating slow I/O."""
+    real_get = registry.get
+
+    def instrumented_get(agent_id):
+        start = time.perf_counter()
+        try:
+            time.sleep(delay)
+            return real_get(agent_id)
+        finally:
+            with lock:
+                intervals.append((start, time.perf_counter()))
+
+    registry.get = instrumented_get  # type: ignore[method-assign]
+
+
+def _overlap_probe(client, intervals):
+    """Fire two concurrent requests and record the blocking-call intervals."""
+
+    def _send():
+        client.post(CHAT_PATH, content=CHAT_BODY, headers={"X-Agent-ID": "agent-1"})
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        first = loop.run_in_executor(None, _send)
+        await asyncio.sleep(0.05)  # let request 1 reach its blocking call
+        second = loop.run_in_executor(None, _send)
+        await second
+        await first
+
+    asyncio.run(scenario())
+    assert len(intervals) == 2, f"expected 2 instrumented calls, got {len(intervals)}"
+
+
 class TestEventLoopNotBlocked:
     def test_slow_registry_reads_overlap(self):
         """Blocking registry reads must be off the event loop.
@@ -143,43 +177,56 @@ class TestEventLoopNotBlocked:
             AgentCard("agent-1", "Agent", "1",
                       policy=SecurityPolicy(upstream_base_url="https://u.test/v1"))
         )
-        real_get = registry.get
         intervals: list[tuple[float, float]] = []
         lock = threading.Lock()
-
-        def instrumented_get(agent_id):
-            start = time.perf_counter()
-            try:
-                time.sleep(0.35)  # simulated blocking registry I/O
-                return real_get(agent_id)
-            finally:
-                with lock:
-                    intervals.append((start, time.perf_counter()))
-
-        registry.get = instrumented_get  # type: ignore[method-assign]
+        _instrument_registry(registry, intervals, lock)
         app = create_app(registry, _FakeUpstream(), identity=AllowAllVerifier())
-        client = TestClient(app)
 
-        def _send():
-            client.post(
-                CHAT_PATH, content=CHAT_BODY, headers={"X-Agent-ID": "agent-1"}
-            )
-
-        async def scenario():
-            loop = asyncio.get_running_loop()
-            first = loop.run_in_executor(None, _send)
-            await asyncio.sleep(0.05)  # let request 1 reach its blocking read
-            second = loop.run_in_executor(None, _send)
-            await second
-            await first
-
-        asyncio.run(scenario())
+        # A SHARED portal is required: Starlette's TestClient starts a fresh
+        # event loop per request unless it is used as a context manager. With
+        # per-request loops a blocking call cannot serialise, so the overlap
+        # assertion below would pass even for a fully inline implementation
+        # (see test_methodology_detects_inline_registry_reads).
+        with TestClient(app) as client:
+            _overlap_probe(client, intervals)
 
         first_start, first_end = intervals[0]
         second_start = intervals[1][0]
         assert second_start < first_end, (
             "registry reads serialised: blocking call running on the event loop "
             f"(first={first_start:.3f}-{first_end:.3f}, second_start={second_start:.3f})"
+        )
+
+    def test_methodology_detects_inline_registry_reads(self, monkeypatch):
+        """Mutation guard: with the offload neutralised reads MUST serialise.
+
+        If this ever fails while the test above passes, the overlap assertion has
+        gone vacuous (e.g. Starlette stopped sharing the portal across requests).
+        """
+        import threading
+
+        import archon_armor.app as app_mod
+
+        registry = InMemoryRegistry()
+        registry.register(
+            AgentCard("agent-1", "Agent", "1",
+                      policy=SecurityPolicy(upstream_base_url="https://u.test/v1"))
+        )
+        intervals: list[tuple[float, float]] = []
+        lock = threading.Lock()
+        _instrument_registry(registry, intervals, lock)
+
+        async def _inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        monkeypatch.setattr(app_mod, "run_in_threadpool", _inline)
+        app = create_app(registry, _FakeUpstream(), identity=AllowAllVerifier())
+        with TestClient(app) as client:
+            _overlap_probe(client, intervals)
+
+        assert intervals[1][0] >= intervals[0][1], (
+            "inline blocking did NOT serialise, so the overlap assertion above "
+            "cannot detect a regression (stale TestClient portal semantics?)"
         )
 
 

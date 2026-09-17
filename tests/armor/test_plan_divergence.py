@@ -159,6 +159,7 @@ class TestMonitorTrajectory:
             span = tracer.start_span(name)
             tracer.end_span(span)
 
+        tracer.flush()  # sink is asynchronous: durability is explicit
         records = load_spans_jsonl(path)
         assert all(set(r) >= {"name", "attributes"} for r in records)
         report = monitor_trajectory(records, plan_text="PLAN: I will search_files")

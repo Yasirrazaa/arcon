@@ -193,6 +193,10 @@ def create_app(
         )
     app = FastAPI(title="archon-armor", version="0.1.0")
     app.state.tracer = tracer
+    if tracer is not None and hasattr(tracer, "flush"):
+        # Span export is asynchronous (bounded, lossy-tolerant telemetry), so
+        # drain it on graceful shutdown to avoid losing the tail on stop.
+        app.add_event_handler("shutdown", tracer.flush)
     app.state.max_body_bytes = max_body_bytes
     metrics = metrics or ArmorMetrics()
     identity = identity or AllowAllVerifier()
@@ -410,7 +414,12 @@ def create_app(
         result = await pipeline.run(exchange)
         blocked = bool(result.blocked)
         if audit is not None and blocked:
-            audit.append("request.check_blocked", agent_id=agent_id, actor="checks")
+            # Off the event loop: an fsync-bound audit write must not stall
+            # concurrent requests. Awaited, so the trail is still durable
+            # before the response is sent.
+            await run_in_threadpool(
+                audit.append, "request.check_blocked", agent_id=agent_id, actor="checks"
+            )
         return JSONResponse(
             {
                 "status": "blocked" if blocked else "allowed",
@@ -467,14 +476,24 @@ def create_app(
                         attributes={**blocked_attrs, "shadow_would_block": True},
                     )
                 if audit is not None:
-                    audit.append("request.shadow_would_block", card.agent_id, actor="armor",
-                                 details={"reason": exchange.block_reason})
+                    await run_in_threadpool(
+                        audit.append,
+                        "request.shadow_would_block",
+                        card.agent_id,
+                        actor="armor",
+                        details={"reason": exchange.block_reason},
+                    )
             else:
                 if request_span is not None:
                     tracer.end_span(request_span, attributes={**blocked_attrs})
                 if audit is not None:
-                    audit.append("request.blocked", card.agent_id, actor="armor",
-                                 details={"reason": exchange.block_reason})
+                    await run_in_threadpool(
+                        audit.append,
+                        "request.blocked",
+                        card.agent_id,
+                        actor="armor",
+                        details={"reason": exchange.block_reason},
+                    )
                 body = _completion_shape(payload, _REFUSAL_CONTENT)
                 body["archon"] = {
                     "blocked": True,
@@ -509,7 +528,9 @@ def create_app(
                 )
 
         if audit is not None:
-            audit.append("request.allowed", card.agent_id, actor="armor")
+            await run_in_threadpool(
+                audit.append, "request.allowed", card.agent_id, actor="armor"
+            )
         result.setdefault("archon", {})
         result["archon"].update({"blocked": False, "agent_id": card.agent_id})
         if request_span is not None:

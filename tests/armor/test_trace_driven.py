@@ -166,6 +166,7 @@ class TestIntegration:
 
         asyncio.run(_produce())
 
+        tracer.flush()  # sink is asynchronous: durability is explicit
         profile = analyze_spans(load_spans_jsonl(tmp_path / "spans.jsonl"))
         attacks = generate_attacks(profile)
         assert attacks  # normalization ran unblocked -> evasion probe expected
