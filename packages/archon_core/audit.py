@@ -102,23 +102,149 @@ class SqliteAuditTrail:
         _migrate_chain_columns(self._conn)
         self._conn.commit()
 
-    def append(self, action: str, agent_id: str | None, actor: str = "system",
-               details: dict | None = None) -> None:
+    def append(
+        self,
+        action: str,
+        agent_id: str | None,
+        actor: str = "system",
+        details: dict | None = None,
+        ts: str | None = None,
+    ) -> None:
+        """Record one event. ``ts`` overrides the wall clock (ISO-8601 UTC).
+
+        The injectable timestamp exists so retention/erasure behaviour is
+        deterministically testable; request paths should not pass it.
+        """
         with self._lock:
             previous = self._conn.execute(
                 "SELECT row_hash FROM audit_events ORDER BY id DESC LIMIT 1"
             ).fetchone()
             prev_hash = previous[0] if previous and previous[0] else GENESIS_HASH
-            ts = datetime.now(timezone.utc).isoformat()
+            stamp = ts or datetime.now(timezone.utc).isoformat()
             details_json = json.dumps(details) if details else None
-            digest = _row_hash(prev_hash, ts, action, agent_id, actor, details_json)
+            digest = _row_hash(prev_hash, stamp, action, agent_id, actor, details_json)
             self._conn.execute(
                 "INSERT INTO audit_events "
                 "(ts, action, agent_id, actor, details, prev_hash, row_hash) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (ts, action, agent_id, actor, details_json, prev_hash, digest),
+                (stamp, action, agent_id, actor, details_json, prev_hash, digest),
             )
             self._conn.commit()
+
+    def export_jsonl(self, path: str, agent_id: str | None = None) -> int:
+        """Stream retained rows to ``path`` as JSONL for WORM/SIEM pipelines.
+
+        Returns the number of rows written. Ordered oldest-first, one JSON
+        object per line (ts/action/agent_id/actor/details), matching the shape
+        of :meth:`query`. ``agent_id`` scopes the export to one data subject —
+        the access half of a DSAR request. Read-only: the chain is untouched.
+        """
+        sql = "SELECT ts, action, agent_id, actor, details FROM audit_events WHERE 1=1"
+        params: list = []
+        if agent_id is not None:
+            sql += " AND agent_id = ?"
+            params.append(agent_id)
+        sql += " ORDER BY id ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        parent = Path(path).parent
+        if str(parent) not in ("", "."):
+            parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            for ts, action, row_agent, actor, details in rows:
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": ts,
+                            "action": action,
+                            "agent_id": row_agent,
+                            "actor": actor,
+                            "details": json.loads(details) if details else None,
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+        return len(rows)
+
+    def _reseal_after_delete(self) -> None:
+        """Recompute the chain after lawful deletion.
+
+        Deleting rows breaks every successor's prev_hash link; recomputing from
+        the oldest surviving row forward restores tamper-evidence WITHOUT
+        retroactively legitimising what was removed: the ``retention.*`` marker
+        appended alongside the deletion is the audit record that truncation
+        happened.
+        """
+        rows = self._conn.execute(
+            "SELECT id, ts, action, agent_id, actor, details FROM audit_events "
+            "ORDER BY id ASC"
+        ).fetchall()
+        previous = GENESIS_HASH
+        for row_id, ts, action, agent_id, actor, details in rows:
+            digest = _row_hash(previous, ts, action, agent_id, actor, details)
+            self._conn.execute(
+                "UPDATE audit_events SET prev_hash = ?, row_hash = ? WHERE id = ?",
+                (previous, digest, row_id),
+            )
+            previous = digest
+        self._conn.commit()
+
+    def prune(self, before: str, actor: str = "retention") -> int:
+        """Delete rows strictly older than the ISO-8601 ``before`` cutoff.
+
+        Bounded retention. Returns the number removed, re-seals the chain, and
+        appends a chained ``retention.pruned`` marker so the trail records its
+        own truncation. Idempotent. Export first: pruned rows are gone from the
+        local store, and their durable copy is the WORM/SIEM export.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM audit_events WHERE ts < ? "
+                "AND action NOT LIKE 'retention.%'",
+                (before,),
+            )
+            removed = cursor.rowcount
+            if removed <= 0:
+                return 0
+            self._conn.commit()
+            self._reseal_after_delete()
+        # append() re-acquires the lock, so it must NOT run inside the block.
+        self.append(
+            "retention.pruned",
+            None,
+            actor=actor,
+            details={"before": before, "pruned": removed},
+        )
+        return removed
+
+    def delete_agent_records(self, agent_id: str, actor: str = "retention") -> int:
+        """Erase one data subject's rows (DSAR erasure).
+
+        Removes only rows attributed to ``agent_id``, re-seals the chain, and
+        records a chained ``retention.erased`` marker attributed to NO agent —
+        so the erasure itself is auditable and a repeat request cannot erase
+        the evidence of the first one. Returns the number of rows removed.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM audit_events WHERE agent_id = ? "
+                "AND action NOT LIKE 'retention.%'",
+                (agent_id,),
+            )
+            removed = cursor.rowcount
+            if removed <= 0:
+                return 0
+            self._conn.commit()
+            self._reseal_after_delete()
+        # append() re-acquires the lock, so it must NOT run inside the block.
+        self.append(
+            "retention.erased",
+            None,
+            actor=actor,
+            details={"agent_id": agent_id, "erased": removed},
+        )
+        return removed
 
     def query(self, action: str | None = None, agent_id: str | None = None) -> list[dict]:
         sql = "SELECT ts, action, agent_id, actor, details FROM audit_events WHERE 1=1"
