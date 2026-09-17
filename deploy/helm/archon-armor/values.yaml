@@ -28,12 +28,27 @@ otelEndpoint: ""         # OTEL_EXPORTER_OTLP_ENDPOINT (Cloud Trace/collector)
 upstreamBaseUrl: ""
 upstreamModel: ""
 
+# SSRF posture for per-agent upstream URLs (registered data, untrusted).
+# Fail closed: loopback / link-local (169.254.169.254) / private targets are
+# refused unless explicitly enabled here. Prefer upstreamAllowedHosts (a
+# comma-separated host allowlist) over upstreamAllowPrivate when only one
+# internal gateway must be reachable.
+upstreamAllowPrivate: false
+upstreamAllowedHosts: ""
+
 # Request-body ceiling (bytes) enforced before parsing/identity checks.
 maxBodyBytes: 1048576
 
 # Governance stores on /data (set tenantDb to enable fail-closed isolation).
 tenantDb: ""
 killswitchDb: ""
+
+# Multi-replica correctness. With replicaCount > 1 an in-process nonce cache
+# and token bucket are per-pod: replay protection and rate limits are then
+# enforced N times independently (i.e. weakened N×). Point both at a shared
+# file on a RWX volume, or leave empty only when replicaCount is 1.
+nonceDb: ""
+rateLimitDb: ""
 
 # Enforce HMAC-signed requests in server mode.
 requireSigned: "1"

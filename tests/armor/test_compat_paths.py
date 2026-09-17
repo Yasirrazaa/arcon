@@ -5,11 +5,9 @@ the first Cloud Run/Cloud Shell container run (ImportError on normalization).
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
-
 from archon_core import compat
 
 

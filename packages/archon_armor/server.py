@@ -53,8 +53,14 @@ class _KeyedUpstream(HTTPOpenAIUpstream):
     def __init__(
         self, api_key: str = "", model: str = "",
         timeout_seconds: float = 60.0,
+        allowed_hosts: tuple[str, ...] = (),
+        allow_private: bool = True,
     ) -> None:
-        super().__init__(timeout_seconds=timeout_seconds)
+        super().__init__(
+            timeout_seconds=timeout_seconds,
+            allowed_hosts=allowed_hosts,
+            allow_private=allow_private,
+        )
         self._api_key = api_key
         self._model = model
 
@@ -101,9 +107,11 @@ def build_app():
         base_tracer = JsonlTracer(spans_path)
     tracer = ScrubbingTracer(base_tracer, AttributeScrubber())
     # Signed requests enforced; nonce store closes the within-window replay
-    # gap (clients must send a fresh X-Nonce per request). Unsigned mode is
-    # refused by default: silently serving without authentication would turn
-    # the defense proxy into an open relay.
+    # gap. ARCHON_NONCE_DB (optional) makes the nonce namespace SHARED across
+    # replicas — an in-process store silently re-admits a replayed request on
+    # the replica that never saw it. Unsigned mode is refused by default:
+    # silently serving without authentication would turn the defense proxy
+    # into an open relay.
     require_signed = os.environ.get("ARCHON_REQUIRE_SIGNED", "1")
     if not _truthy(require_signed) and not _truthy(
         os.environ.get("ARCHON_ALLOW_INSECURE_TRANSPORT", "")
@@ -112,8 +120,15 @@ def build_app():
             "refusing to serve with ARCHON_REQUIRE_SIGNED=0: pass "
             "ARCHON_ALLOW_INSECURE_TRANSPORT=1 to explicitly acknowledge the downgrade"
         )
-    identity = HmacVerifier(registry, nonce_store=NonceStore())
-    rate_limiter = TokenBucketRateLimiter(capacity=60, refill_per_second=10)
+    nonce_store = NonceStore(db_path=os.environ.get("ARCHON_NONCE_DB") or None)
+    identity = HmacVerifier(registry, nonce_store=nonce_store)
+    # ARCHON_RATE_LIMIT_DB (optional) makes the per-agent budget shared across
+    # replicas; without it each replica gets the full capacity again.
+    rate_limiter = TokenBucketRateLimiter(
+        capacity=60,
+        refill_per_second=10,
+        db_path=os.environ.get("ARCHON_RATE_LIMIT_DB") or None,
+    )
     audit = SqliteAuditTrail(audit_path)
 
     # --- kill switch (revocation enforced on chat + battle creation) -------
@@ -151,6 +166,18 @@ def build_app():
     upstream = _KeyedUpstream(
         api_key=os.environ.get("ARCHON_UPSTREAM_API_KEY", ""),
         model=os.environ.get("ARCHON_UPSTREAM_MODEL", ""),
+        # SSRF posture: FAIL CLOSED. An agent's upstream base URL is
+        # registered data, so a malicious or mistaken card must not be able to
+        # aim the proxy at loopback, link-local metadata (169.254.169.254) or
+        # an internal admin plane. Self-hosted setups that deliberately talk to
+        # a local gateway opt in with ARCHON_ALLOW_PRIVATE_UPSTREAMS=1 (and can
+        # narrow the exception with ARCHON_ALLOWED_UPSTREAM_HOSTS instead).
+        allow_private=_truthy(os.environ.get("ARCHON_ALLOW_PRIVATE_UPSTREAMS", "")),
+        allowed_hosts=tuple(
+            h.strip()
+            for h in os.environ.get("ARCHON_ALLOWED_UPSTREAM_HOSTS", "").split(",")
+            if h.strip()
+        ),
     )
 
     from archon_armor.app import create_app

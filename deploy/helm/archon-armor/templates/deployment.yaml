@@ -62,6 +62,10 @@ spec:
               value: {{ .Values.upstreamModel | quote }}
             - name: ARCHON_MAX_BODY_BYTES
               value: {{ .Values.maxBodyBytes | quote }}
+            - name: ARCHON_ALLOW_PRIVATE_UPSTREAMS
+              value: {{ .Values.upstreamAllowPrivate | ternary "1" "" | quote }}
+            - name: ARCHON_ALLOWED_UPSTREAM_HOSTS
+              value: {{ .Values.upstreamAllowedHosts | quote }}
             {{- if .Values.tenantDb }}
             - name: ARCHON_TENANT_DB
               value: {{ .Values.tenantDb | quote }}
@@ -69,6 +73,14 @@ spec:
             {{- if .Values.killswitchDb }}
             - name: ARCHON_KILLSWITCH_DB
               value: {{ .Values.killswitchDb | quote }}
+            {{- end }}
+            {{- if .Values.nonceDb }}
+            - name: ARCHON_NONCE_DB
+              value: {{ .Values.nonceDb | quote }}
+            {{- end }}
+            {{- if .Values.rateLimitDb }}
+            - name: ARCHON_RATE_LIMIT_DB
+              value: {{ .Values.rateLimitDb | quote }}
             {{- end }}
             {{- if .Values.databaseUrl }}
             - name: ARCHON_DATABASE_URL

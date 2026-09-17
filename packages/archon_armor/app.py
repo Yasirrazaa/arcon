@@ -33,6 +33,7 @@ from archon_core.security.authn import AllowAllVerifier, IdentityVerifier
 from archon_core.security.ratelimit import TokenBucketRateLimiter
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from .battles import BattleManager
 from .metrics import ArmorMetrics
@@ -319,7 +320,10 @@ def create_app(
             )
         agent_id = verdict.agent_id
         try:
-            card = registry.get(agent_id)
+            # SQLite/psycopg reads block; running them inline would freeze the
+            # event loop for every concurrent request. Offload to the default
+            # executor so a slow registry cannot stall other in-flight work.
+            card = await run_in_threadpool(registry.get, agent_id)
         except AgentNotFoundError:
             return JSONResponse(
                 {"error": {"message": f"Unknown agent identity: {agent_id}"}},

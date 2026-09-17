@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import secrets
+import sqlite3
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -57,38 +60,96 @@ class Verdict:
 
 
 class NonceStore:
-    """In-memory single-use nonce cache closing the HMAC replay window.
+    """Single-use nonce cache; in-memory by default, SQLite when ``db_path``.
 
-    register() returns True exactly once per nonce within ttl_seconds
-    (monotonic clock). Expired entries are pruned opportunistically on each
-    insert; when max_entries is exceeded the oldest entries are evicted, so
-    memory stays bounded under unbounded adversarial traffic.
+    ``db_path`` switches to a SQLite-backed store: multiple replicas sharing
+    the same file enforce a single nonce namespace, which is the point — an
+    in-process store lets a replayed request be accepted by the replica that
+    never saw it. SQLite gives the cross-replica guarantee with no extra
+    infrastructure; swap in Redis for higher throughput (same interface).
 
-    Per-process only: it resets on restart and is not shared across replicas
-    (see SECURITY.md §2/§4).
+    Shared stores use a wall-clock timestamp (not ``time.monotonic()``) so the
+    TTL is meaningful across processes. Entries beyond ``max_entries`` are
+    evicted oldest-first, keeping memory bounded under adversarial traffic.
     """
 
-    def __init__(self, ttl_seconds: int = 600, max_entries: int = 100000):
+    def __init__(
+        self,
+        ttl_seconds: int = 600,
+        max_entries: int = 100000,
+        db_path: str | None = None,
+    ):
         self._ttl = ttl_seconds
         self._max_entries = max_entries
-        self._nonces: dict[str, float] = {}  # insertion order == age order
+        self._shared = db_path is not None
+        self._lock = threading.Lock()
+        if db_path:
+            parent = os.path.dirname(db_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            self._conn = sqlite3.connect(db_path, check_same_thread=False)
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS nonces ("
+                "nonce TEXT PRIMARY KEY, seen_at REAL NOT NULL)"
+            )
+            self._conn.commit()
+        else:
+            self._conn = None
+            self._nonces: dict[str, float] = {}  # insertion order == age order
+
+    @property
+    def shared(self) -> bool:
+        """True when backed by a cross-replica store, not per-process memory."""
+        return self._shared
 
     def register(self, nonce: str) -> bool:
-        now = time.monotonic()
-        self._prune_expired(now)
-        if nonce in self._nonces:
-            return False
-        self._nonces[nonce] = now
-        while len(self._nonces) > self._max_entries:
-            oldest = next(iter(self._nonces))
-            del self._nonces[oldest]
+        now = time.time() if self._shared else time.monotonic()
+        with self._lock:
+            if self._shared:
+                return self._register_shared(nonce, now)
+            self._prune_expired(now)
+            if nonce in self._nonces:
+                return False
+            self._nonces[nonce] = now
+            while len(self._nonces) > self._max_entries:
+                oldest = next(iter(self._nonces))
+                del self._nonces[oldest]
+            return True
+
+    def _register_shared(self, nonce: str, now: float) -> bool:
+        cutoff = now - self._ttl
+        self._conn.execute("DELETE FROM nonces WHERE seen_at < ?", (cutoff,))
+        try:
+            self._conn.execute(
+                "INSERT INTO nonces (nonce, seen_at) VALUES (?, ?)", (nonce, now)
+            )
+            self._conn.commit()
+        except sqlite3.IntegrityError:
+            return False  # another replica already consumed this nonce
+        self._enforce_cap_shared()
         return True
+
+    def _enforce_cap_shared(self) -> None:
+        count = self._conn.execute("SELECT COUNT(*) FROM nonces").fetchone()[0]
+        if count <= self._max_entries:
+            return
+        overflow = count - self._max_entries
+        self._conn.execute(
+            "DELETE FROM nonces WHERE nonce IN ("
+            "SELECT nonce FROM nonces ORDER BY seen_at ASC LIMIT ?)",
+            (overflow,),
+        )
+        self._conn.commit()
 
     def _prune_expired(self, now: float) -> None:
         cutoff = now - self._ttl
         expired = [nonce for nonce, ts in self._nonces.items() if ts < cutoff]
         for nonce in expired:
             del self._nonces[nonce]
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
 
 
 class IdentityVerifier(ABC):
