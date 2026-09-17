@@ -14,11 +14,12 @@ or via the CLI:
 
 from __future__ import annotations
 
+import hmac as _hmac
 import os
 from typing import Any
 
 from archon_core.registry.base import Registry
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
@@ -42,13 +43,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
 <h1>Archon <span>Armor</span> — Fleet Dashboard</h1>
 <div id="meta">Loading…</div>
+<script>
+const UI_AUTH = window.__ARCHON_UI_TOKEN
+  ? {'Authorization': 'Bearer ' + window.__ARCHON_UI_TOKEN} : {};
+</script>
 <table id="agents">
   <thead><tr><th>Agent</th><th>Version</th><th>Upstream</th><th>Block categories</th><th>Min confidence</th><th>Output guardrails</th><th>LLM budget</th></tr></thead>
   <tbody></tbody>
 </table>
 <script>
 async function refresh() {
-  const s = await (await fetch('/ui/api/summary')).json();
+  const s = await (await fetch('/ui/api/summary', {headers: UI_AUTH})).json();
   document.getElementById('meta').textContent =
     `${s.total_agents} agent(s) under armor`;
   const tbody = document.querySelector('#agents tbody');
@@ -87,20 +92,58 @@ def _agent_payload(card: Any) -> dict[str, Any]:
     }
 
 
-def create_ui_app(registry: Registry, battles: Any | None = None) -> FastAPI:
+def _bearer_token(authorization: str | None) -> str:
+    parts = (authorization or "").split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
+def create_ui_app(
+    registry: Registry, battles: Any | None = None, auth_token: str | None = None
+) -> FastAPI:
+    """Fleet dashboard.
+
+    ``auth_token`` gates EVERY route (page + APIs) behind
+    ``Authorization: Bearer <token>`` — the summary exposes agent ids, upstream
+    URLs and policy posture, i.e. a target map. ``auth_token=None`` keeps the
+    dashboard open for local development only; the standalone/CLI factories
+    refuse that mode unless ARCHON_ALLOW_INSECURE_TRANSPORT=1 acknowledges it.
+    """
     app = FastAPI(title="archon-armor-ui", docs_url=None, redoc_url=None)
 
+    def _require_auth(request: Request) -> JSONResponse | None:
+        if auth_token is None:
+            return None
+        supplied = _bearer_token(request.headers.get("Authorization"))
+        if not supplied or not _hmac.compare_digest(supplied, auth_token):
+            return JSONResponse(
+                {"error": "unauthorized: dashboard requires a bearer token"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return None
+
     @app.get("/ui", response_class=HTMLResponse)
-    def dashboard() -> str:
+    def dashboard(request: Request) -> Any:
+        denial = _require_auth(request)
+        if denial is not None:
+            return denial
         return _DASHBOARD_HTML
 
     @app.get("/ui/api/summary")
-    def summary() -> JSONResponse:
+    def summary(request: Request) -> Any:
+        denial = _require_auth(request)
+        if denial is not None:
+            return denial
         agents = [_agent_payload(c) for c in registry.list_agents()]
         return JSONResponse({"total_agents": len(agents), "agents": agents})
 
     @app.get("/ui/api/battles")
-    def battle_list() -> JSONResponse:
+    def battle_list(request: Request) -> Any:
+        denial = _require_auth(request)
+        if denial is not None:
+            return denial
         if battles is None:
             return JSONResponse([])
         return JSONResponse(
@@ -123,4 +166,12 @@ def create_standalone_app() -> FastAPI:
     from archon_core.registry.sqlite import SqliteRegistry
 
     path = os.environ.get("ARCHON_REGISTRY_PATH", "/tmp/archon-registry.db")
-    return create_ui_app(SqliteRegistry(path))
+    token = os.environ.get("ARCHON_UI_TOKEN", "") or None
+    if token is None and os.environ.get("ARCHON_ALLOW_INSECURE_TRANSPORT", "") != "1":
+        raise RuntimeError(
+            "refusing to serve the fleet dashboard without ARCHON_UI_TOKEN: the "
+            "summary API exposes agent ids, upstream URLs and policy posture. "
+            "Set ARCHON_UI_TOKEN, or ARCHON_ALLOW_INSECURE_TRANSPORT=1 to "
+            "explicitly acknowledge the unauthenticated local-only downgrade."
+        )
+    return create_ui_app(SqliteRegistry(path), auth_token=token)

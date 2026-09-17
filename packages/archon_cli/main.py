@@ -219,7 +219,19 @@ def _cmd_serve(args) -> int:
 def _cmd_ui(args) -> int:
     from archon_armor.ui import create_ui_app
 
-    app = create_ui_app(SqliteRegistry(args.registry))
+    # Fail-closed, same contract as the standalone factory: the dashboard
+    # exposes fleet posture, so it is gated by ARCHON_UI_TOKEN unless the
+    # operator explicitly acknowledges the unauthenticated downgrade.
+    token = os.environ.get("ARCHON_UI_TOKEN", "") or None
+    if token is None and os.environ.get("ARCHON_ALLOW_INSECURE_TRANSPORT", "") != "1":
+        print(
+            "error: refusing to serve the fleet dashboard without ARCHON_UI_TOKEN "
+            "(set it, or ARCHON_ALLOW_INSECURE_TRANSPORT=1 to acknowledge the "
+            "unauthenticated local-only downgrade)",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    app = create_ui_app(SqliteRegistry(args.registry), auth_token=token)
     _run_uvicorn(app, host=args.host, port=args.port)
     return 0
 
