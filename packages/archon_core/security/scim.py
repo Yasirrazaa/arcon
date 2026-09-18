@@ -85,7 +85,7 @@ def _row_to_user(row: tuple) -> ScimUser:
     )
 
 
-class ScimUserStore:
+class SqliteScimUserStore:
     """sqlite-backed store for SCIM User resources."""
 
     def __init__(self, path_or_conn: str | sqlite3.Connection | None = None):
@@ -197,6 +197,99 @@ class ScimUserStore:
             return None
         user.active = False
         return self.update(user)
+
+
+
+class PostgresScimUserStore:
+    def __init__(self, dsn: str):
+        import psycopg
+        self.dsn = dsn
+        self._connector = lambda: psycopg.connect(self.dsn, autocommit=True, connect_timeout=10)
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS scim_users ("
+                    "id TEXT PRIMARY KEY, user_name TEXT NOT NULL UNIQUE, "
+                    "display_name TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, "
+                    "groups_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, "
+                    "modified_at TEXT NOT NULL)"
+                )
+
+    def close(self) -> None:
+        pass
+
+    def create(self, user_name: str, display_name: str, active: bool = True, groups: list[str] | None = None) -> ScimUser:
+        import uuid, json
+        from psycopg import errors
+        now = _utc_now_iso()
+        user = ScimUser(
+            id=uuid.uuid4().hex, user_name=user_name, display_name=display_name,
+            active=active, groups=list(groups or []), created_at=now, modified_at=now
+        )
+        try:
+            with self._connector() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO scim_users (id, user_name, display_name, active, groups_json, created_at, modified_at) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                        (user.id, user.user_name, user.display_name, int(user.active), json.dumps(user.groups), user.created_at, user.modified_at)
+                    )
+        except errors.UniqueViolation as exc:
+            raise DuplicateUserNameError(user_name) from exc
+        return user
+
+    def get_by_id(self, user_id: str) -> ScimUser | None:
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, user_name, display_name, active, groups_json, created_at, modified_at FROM scim_users WHERE id = %s", (user_id,))
+                row = cur.fetchone()
+        return _row_to_user(row) if row else None
+
+    def get_by_user_name(self, user_name: str) -> ScimUser | None:
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, user_name, display_name, active, groups_json, created_at, modified_at FROM scim_users WHERE user_name = %s", (user_name,))
+                row = cur.fetchone()
+        return _row_to_user(row) if row else None
+
+    def list(self, filter_param: str | None = None) -> list[ScimUser]:
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, user_name, display_name, active, groups_json, created_at, modified_at FROM scim_users ORDER BY created_at")
+                users = [_row_to_user(row) for row in cur.fetchall()]
+        target = _parse_filter(filter_param)
+        if target is not None:
+            users = [u for u in users if u.user_name == target]
+        return users
+
+    def update(self, user: ScimUser) -> ScimUser:
+        import json
+        user.modified_at = _utc_now_iso()
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE scim_users SET display_name = %s, active = %s, groups_json = %s, modified_at = %s WHERE id = %s",
+                    (user.display_name, int(user.active), json.dumps(user.groups), user.modified_at, user.id)
+                )
+        return user
+
+    def delete(self, user_id: str) -> bool:
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM scim_users WHERE id = %s", (user_id,))
+                return cur.rowcount > 0
+
+    def deactivate(self, user_id: str) -> ScimUser | None:
+        user = self.get_by_id(user_id)
+        if user is None: return None
+        user.active = False
+        return self.update(user)
+
+class ScimUserStore:
+    def __new__(cls, path_or_conn=None):
+        if isinstance(path_or_conn, str) and path_or_conn.startswith(("postgres://", "postgresql://")):
+            return PostgresScimUserStore(path_or_conn)
+        return SqliteScimUserStore(path_or_conn)
 
 
 def _parse_filter(filter_param: str | None) -> str | None:

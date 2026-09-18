@@ -45,7 +45,7 @@ class KillSwitchResult:
         }
 
 
-class KillSwitch:
+class SqliteKillSwitch:
     """Persistent, auditable agent revocation store."""
 
     def __init__(self, store_path: str | None = None, audit=None) -> None:
@@ -123,6 +123,79 @@ class KillSwitch:
 
     def close(self) -> None:
         self._conn.close()
+
+
+
+class PostgresKillSwitch:
+    def __init__(self, store_path: str, audit=None) -> None:
+        import psycopg
+        self._audit = audit
+        self.dsn = store_path
+        self._connector = lambda: psycopg.connect(self.dsn, autocommit=True, connect_timeout=10)
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS revocations ("
+                    "agent_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL)"
+                )
+
+    def trigger(self, agent_id: str) -> KillSwitchResult:
+        import time
+        from datetime import datetime, timezone
+        start = time.perf_counter()
+        actions = []
+        now = datetime.now(timezone.utc).isoformat()
+        
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT revoked_at FROM revocations WHERE agent_id = %s", (agent_id,))
+                row = cur.fetchone()
+                if row is None:
+                    cur.execute("INSERT INTO revocations (agent_id, revoked_at) VALUES (%s, %s)", (agent_id, now))
+                    actions.append("revoked_agent")
+                    if self._audit is not None:
+                        self._audit.append("agent.kill_switch", agent_id, actor="killswitch", details={"action": "revoke"})
+                    revoked_at = now
+                else:
+                    revoked_at = row[0]
+
+        mttc_ms = round((time.perf_counter() - start) * 1000.0, 3)
+        return KillSwitchResult(
+            agent_id=agent_id,
+            revoked_at=revoked_at,
+            actions=actions if actions else ["already_revoked"],
+            mttc_ms=mttc_ms,
+        )
+
+    def restore(self, agent_id: str) -> bool:
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM revocations WHERE agent_id = %s", (agent_id,))
+                removed = cur.rowcount > 0
+        if removed and self._audit is not None:
+            self._audit.append("agent.kill_switch", agent_id, actor="killswitch", details={"action": "restore"})
+        return removed
+
+    def is_revoked(self, agent_id: str) -> bool:
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM revocations WHERE agent_id = %s", (agent_id,))
+                return cur.fetchone() is not None
+
+    def revoked_agents(self) -> list[str]:
+        with self._connector() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT agent_id FROM revocations")
+                return sorted(r[0] for r in cur.fetchall())
+
+    def close(self) -> None:
+        pass
+
+class KillSwitch:
+    def __new__(cls, store_path=None, audit=None):
+        if isinstance(store_path, str) and store_path.startswith(("postgres://", "postgresql://")):
+            return PostgresKillSwitch(store_path, audit)
+        return SqliteKillSwitch(store_path, audit)
 
 
 def save_result_json(result: KillSwitchResult, path: str) -> None:
