@@ -1,5 +1,15 @@
 # Default values for archon-armor.
-replicaCount: 2
+#
+# SCALING: replicaCount defaults to 1 on purpose. With SQLite state on /data,
+# two replicas means two independent registries (agents registered on one are
+# unknown to the other) and two halves of the audit trail. To scale out:
+#   1. set databaseUrl (Postgres) so the agent registry is shared, and
+#   2. point nonceDb/rateLimitDb at a shared RWX volume (shared nonce namespace
+#      and ONE rate-limit budget instead of N). The audit trail is still
+#      per-pod SQLite, so expect one audit file per replica until the
+#      Postgres-backed audit trail lands.
+# Without both, keep replicaCount at 1.
+replicaCount: 1
 
 image:
   repository: ghcr.io/yasirrazaa/archon-armor
@@ -46,9 +56,49 @@ killswitchDb: ""
 # Multi-replica correctness. With replicaCount > 1 an in-process nonce cache
 # and token bucket are per-pod: replay protection and rate limits are then
 # enforced N times independently (i.e. weakened N×). Point both at a shared
-# file on a RWX volume, or leave empty only when replicaCount is 1.
-nonceDb: ""
-rateLimitDb: ""
+# file on a RWX volume (set persistence.enabled), or leave empty only when
+# replicaCount is 1.
+nonceDb: "/data/nonce.db"
+rateLimitDb: "/data/rate-limit.db"
+
+# State on /data: with persistence disabled (default) the volume is an
+# emptyDir and EVERYTHING on /data is lost on pod restart. Enable for
+# single-replica durability, or use a RWX storage class for multi-replica
+# shared stores. Prefer databaseUrl (Postgres) for the registry.
+persistence:
+  enabled: false
+  existingClaim: ""        # use an existing PVC instead of creating one
+  accessModes:
+    - ReadWriteOnce
+  size: 5Gi
+  storageClass: ""
+
+# Survive node drains: evictions must leave at least minAvailable replicas.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Default-deny ingress. Disabled by default because it depends on the cluster
+# CNI supporting NetworkPolicy; when enabled, only the listed sources may
+# reach the proxy (see templates/networkpolicy.yaml).
+networkPolicy:
+  enabled: false
+  # Each entry becomes an ingress "from" peer. Default allows all sources on
+  # the service port; tighten to your ingress controller / mesh namespace.
+  ingress:
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - port: 8080
+          protocol: TCP
+
+# Horizontal scaling requires the metrics-server. When disabled the fixed
+# replicaCount applies.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 80
 
 # Enforce HMAC-signed requests in server mode.
 requireSigned: "1"

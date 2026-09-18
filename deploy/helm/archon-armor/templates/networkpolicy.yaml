@@ -1,0 +1,16 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "archon-armor.fullname" . }}
+  labels:
+    app: {{ include "archon-armor.name" . }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ include "archon-armor.name" . }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- toYaml .Values.networkPolicy.ingress | nindent 4 }}
+{{- end }}

@@ -5,7 +5,9 @@ metadata:
   labels:
     app: {{ include "archon-armor.name" . }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       app: {{ include "archon-armor.name" . }}
@@ -112,4 +114,9 @@ spec:
             failureThreshold: 3
       volumes:
         - name: data
+        {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default (include "archon-armor.fullname" .) }}
+        {{- else }}
           emptyDir: {}
+        {{- end }}

@@ -24,8 +24,10 @@ CHART = Path(__file__).resolve().parents[2] / "deploy" / "helm" / "archon-armor"
 
 def test_values_expose_multireplica_store_paths():
     values = yaml.safe_load((CHART / "values.yaml").read_text())
-    assert values["nonceDb"] == ""
-    assert values["rateLimitDb"] == ""
+    # On /data by default so a single replica gets durable replay/rate-limit
+    # state, and replicas sharing a RWX volume get ONE namespace/budget.
+    assert values["nonceDb"] == "/data/nonce.db"
+    assert values["rateLimitDb"] == "/data/rate-limit.db"
 
 
 def test_values_expose_ssrf_posture():

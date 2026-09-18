@@ -1,0 +1,47 @@
+# Keep the Docker build context to what the image actually needs. The repo
+# root carries ~1.1 GB of gitignored competitor harnesses (agentdojo, PyRIT,
+# promptfoo, garak, ...) — without this file every `docker build` shipped all
+# of it.
+.git
+.gitignore
+.venv
+venv
+**/__pycache__/
+*.pyc
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+dist
+build
+*.egg-info
+
+# Local research clones and local-only artifacts (never part of the image).
+agentdojo/
+agent-scan/
+augustus/
+caisi-cyber-evals/
+deepeval/
+deepteam/
+finbot-ctf/
+garak/
+Guardrails/
+promptfoo/
+PyRIT/
+ragas/
+AUDIT_*.md
+audit-*.md
+
+# Dev/test-only material.
+tests/
+docs/
+*.md
+!README.md
+deploy/
+.github/
+sample.env
+
+# Local-only secrets — a live-looking .env already sits at the repo root; never
+# ship workstation credentials into an image or a commit.
+.env
+.env.*
