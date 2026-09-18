@@ -4,8 +4,10 @@ Unit tests run against a fake DBAPI connection that records SQL and can raise
 the real psycopg exceptions, so CRUD + error mapping are fully exercised
 offline. A real-Postgres integration test runs when ARCHON_TEST_DATABASE_URL
 is set (CI/`docker run postgres`).
-"""
 
+Phase 9a: registry secrets are sealed (encrypted at rest) by default, so
+every PostgresRegistry in these tests is given an explicit vault key.
+"""
 from __future__ import annotations
 
 import json
@@ -17,6 +19,14 @@ from archon_core.registry.base import (
     DuplicateAgentError,
     SecurityPolicy,
 )
+from archon_core.registry.vault import SecretVault
+
+_VAULT_KEY = SecretVault.generate_key()
+
+
+@pytest.fixture(autouse=True)
+def _vault_key(monkeypatch):
+    monkeypatch.setenv("ARCHON_SECRET_VAULT_KEY", _VAULT_KEY.decode())
 
 
 class FakeCursor:
@@ -100,7 +110,9 @@ def test_register_inserts_all_columns_with_json_policy():
     loaded = json.loads(params[4])  # policy column
     assert loaded["block_categories"] == ["jailbreak"]
     assert loaded["min_confidence"] == 0.6
-    assert params[6] == "sk-secret"  # api_secret
+    # Phase 9a: api_secret is stored sealed, never as plaintext.
+    assert params[6] != "sk-secret"
+    assert str(params[6]).startswith("v1:fernet:")
 
 
 def test_register_duplicate_raises_duplicate_error():

@@ -81,7 +81,7 @@ def build_app():
 
     from archon_armor.app import create_app
 
-    return create_app(
+    application = create_app(
         registry=registry,
         upstream=upstream,
         scim_store=scim_store,
@@ -89,6 +89,10 @@ def build_app():
         allow_insecure_scim=allow_insecure_scim,
         **stack.create_app_kwargs(),
     )
+    # Phase 9a (C-4): one vault per process. FastAPI app.state is the shared
+    # extension point routes can use for vault-backed operations.
+    application.state.secret_vault = getattr(registry, "_vault", None)
+    return application
 
 # Module-level app for `uvicorn archon_armor.server:app`
 app = None

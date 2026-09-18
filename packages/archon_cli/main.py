@@ -49,6 +49,30 @@ def _cmd_register(args) -> int:
     return 0
 
 
+def _cmd_rotate_secret(args) -> int:
+    """Phase 9a (C-4): operator rotation entrypoint for agent signing secrets."""
+    registry = SqliteRegistry(args.registry)
+    try:
+        rotated = registry.update_secret(
+            args.agent, args.current_secret, args.secret
+        )
+    except AgentNotFoundError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+    card = registry.get(args.agent)
+    print(
+        json.dumps(
+            {
+                "agent_id": args.agent,
+                "rotated": rotated,
+                # Raw stored record (sealed) — plaintext is never re-printed.
+                "record": registry.get_secret_record(args.agent),
+            }
+        )
+    )
+    return 0
+
+
 def _cmd_scan(args) -> int:
     if getattr(args, "config", ""):
         from archon_core.config import apply_config_to_args, load_scan_config
@@ -550,6 +574,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--version", default="1.0.0")
     p_reg.add_argument("--upstream-base-url", default="")
     p_reg.set_defaults(func=_cmd_register)
+
+    p_rot = sub.add_parser(
+        "rotate-secret", help="rotate an agent's signing secret (auth with current secret)"
+    )
+    p_rot.add_argument("--registry", required=True)
+    p_rot.add_argument("--agent", required=True)
+    p_rot.add_argument("--current-secret", required=True)
+    p_rot.add_argument("--secret", required=True, help="new signing secret")
+    p_rot.set_defaults(func=_cmd_rotate_secret)
 
     p_scan = sub.add_parser("scan", help="run a security probe battle against a registered agent")
     p_scan.add_argument("--registry", default="")

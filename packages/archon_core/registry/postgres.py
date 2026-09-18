@@ -23,6 +23,7 @@ from .base import (
     Registry,
     SecurityPolicy,
 )
+from .vault import ENV_KEY, SecretVault
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS agents (
@@ -71,10 +72,15 @@ class PostgresRegistry(Registry):
         self,
         dsn: str,
         connector: Callable[[], object] | None = None,
+        vault: SecretVault | None = None,
     ):
         self.dsn = dsn
         self._connector = connector or self._default_connector
         self._lock = threading.Lock()
+        # Phase 9a (C-4): a shared database MUST be keyed by an externally
+        # managed secret (KMS / secret manager). Co-locating the key with the
+        # data would defeat sealing, so the default fails fast instead.
+        self._vault = vault or SecretVault.for_postgres()
         self._bootstrap()
 
     def _default_connector(self):
@@ -96,6 +102,9 @@ class PostgresRegistry(Registry):
             conn = self._connector()
             try:
                 with conn.cursor() as cur:
+                    sealed = card.api_secret
+                    if sealed and not self._vault.is_sealed(sealed):
+                        sealed = self._vault.seal(card.agent_id, card.api_secret)
                     cur.execute(
                         "INSERT INTO agents VALUES (%s, %s, %s, %s, %s, %s, %s)",
                         (
@@ -105,7 +114,7 @@ class PostgresRegistry(Registry):
                             json.dumps(card.capabilities),
                             json.dumps(_policy_to_dict(card.policy)),
                             card.created_at,
-                            card.api_secret,
+                            sealed,
                         ),
                     )
             except Exception as exc:
@@ -133,7 +142,75 @@ class PostgresRegistry(Registry):
                 conn.close()
         if row is None:
             raise AgentNotFoundError(f"unknown agent: {agent_id}")
-        return _row_to_card(row)
+        return self._open_row(agent_id, row)
+
+    def _open_row(self, agent_id: str, row) -> AgentCard:
+        """Hydrate a row, unsealing (and legacy-upgrading) its api_secret."""
+        card = _row_to_card(row)
+        secret = card.api_secret
+        if secret and not self._vault.is_sealed(secret):
+            # Pre-vault row: re-seal immediately so plaintext stops persisting.
+            with self._lock:
+                conn = self._connector()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE agents SET api_secret = %s WHERE agent_id = %s",
+                            (self._vault.seal(agent_id, secret), agent_id),
+                        )
+                finally:
+                    conn.close()
+        elif secret and self._vault.is_sealed(secret):
+            opened = self._vault.open_secret(agent_id, secret)
+            if opened is None:
+                raise AgentNotFoundError(
+                    f"agent {agent_id}: secret record unreadable "
+                    f"(vault key mismatch? see {ENV_KEY})"
+                )
+            card.api_secret = opened
+        return card
+
+    def update_secret(
+        self, agent_id: str, current_secret: str, new_secret: str
+    ) -> bool:
+        """Rotate an agent's signing secret (authenticates with the current one)."""
+        with self._lock:
+            conn = self._connector()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT api_secret FROM agents WHERE agent_id = %s",
+                        (agent_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        raise AgentNotFoundError(f"unknown agent: {agent_id}")
+                    if not self._vault.verify(agent_id, current_secret, row[0]):
+                        # Uniform error: never reveal whether the agent exists.
+                        raise AgentNotFoundError(f"unknown agent: {agent_id}")
+                    cur.execute(
+                        "UPDATE agents SET api_secret = %s WHERE agent_id = %s",
+                        (self._vault.seal(agent_id, new_secret), agent_id),
+                    )
+                    return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def get_secret_record(self, agent_id: str) -> str | None:
+        """Raw stored value for ``agent_id`` — the sealed record, never
+        plaintext once sealed. Operators use this to verify sealing at rest."""
+        with self._lock:
+            conn = self._connector()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT api_secret FROM agents WHERE agent_id = %s",
+                        (agent_id,),
+                    )
+                    row = cur.fetchone()
+            finally:
+                conn.close()
+        return row[0] if row else None
 
     def get_policy(self, agent_id: str) -> SecurityPolicy:
         return self.get(agent_id).policy

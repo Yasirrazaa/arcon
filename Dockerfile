@@ -32,3 +32,6 @@ VOLUME ["/data"]
 EXPOSE 8080
 
 CMD ["uvicorn", "archon_armor.server:app", "--host", "0.0.0.0", "--port", "8080"]
+
+# Pre-registered demo agent (see deploy/gcp/deploy.sh)
+COPY deploy/seed/registry.db /data/registry.db

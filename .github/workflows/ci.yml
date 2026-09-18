@@ -58,4 +58,7 @@ jobs:
       - name: Postgres registry integration tests
         env:
           ARCHON_TEST_DATABASE_URL: postgresql://armor:pass@localhost:5432/armor
+          # Phase 9a: registry secrets are encrypted at rest; CI provides the
+          # key exactly as production would (KMS/secret manager in real deploys).
+          ARCHON_SECRET_VAULT_KEY: ${{ secrets.ARCHON_SECRET_VAULT_KEY || 'B9zXqV2nR7pLw4sKd8YfT1mE6uJ3hC5aQ0oN9iG7vXk=' }}
         run: uv run pytest tests/armor/test_postgres_registry.py -q
