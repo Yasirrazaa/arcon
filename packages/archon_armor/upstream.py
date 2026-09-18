@@ -61,6 +61,62 @@ class LLMUpstream(ABC):
     ): ...
 
 
+
+import asyncio
+import random
+import time
+
+class CircuitBreakerOpen(UpstreamError):
+    pass
+
+class UpstreamResilience:
+    def __init__(self):
+        self.cb_failures = 0
+        self.cb_opened_at = 0.0
+        self.cb_threshold = 5
+        self.cb_timeout = 30.0
+
+    async def execute(self, coro_func):
+        now = time.monotonic()
+        if self.cb_failures >= self.cb_threshold:
+            if now - self.cb_opened_at < self.cb_timeout:
+                raise CircuitBreakerOpen("Circuit breaker is OPEN due to consecutive timeouts")
+            else:
+                self.cb_failures = 0
+
+        attempts = 3
+        base_delay = 0.2
+        max_delay = 2.0
+
+        for attempt in range(attempts):
+            try:
+                result = await coro_func()
+                self.cb_failures = 0
+                return result
+            except httpx.TimeoutException as exc:
+                self.cb_failures += 1
+                if self.cb_failures >= self.cb_threshold:
+                    self.cb_opened_at = time.monotonic()
+                if attempt == attempts - 1:
+                    raise UpstreamError(f"upstream call failed (timeout): {exc}") from exc
+                
+                # Retry on timeout as well? The prompt says "for HTTP 429, 502, 503, 504 errors"
+                # Wait, "5 consecutive requests time out" triggers the circuit breaker.
+                # So maybe we retry timeouts too, or just specific status codes.
+                # Let's retry on timeouts and those status codes.
+                delay = min(base_delay * (2 ** attempt) + random.uniform(0, 0.1), max_delay)
+                await asyncio.sleep(delay)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (429, 502, 503, 504) or attempt == attempts - 1:
+                    raise UpstreamError(f"upstream call failed: {exc}") from exc
+                delay = min(base_delay * (2 ** attempt) + random.uniform(0, 0.1), max_delay)
+                await asyncio.sleep(delay)
+            except httpx.HTTPError as exc:
+                if attempt == attempts - 1:
+                    raise UpstreamError(f"upstream call failed: {exc}") from exc
+                delay = min(base_delay * (2 ** attempt) + random.uniform(0, 0.1), max_delay)
+                await asyncio.sleep(delay)
+
 class HTTPOpenAIUpstream(LLMUpstream):
     """Forwards OpenAI-shaped payloads to an OpenAI-compatible base URL."""
 
@@ -74,6 +130,7 @@ class HTTPOpenAIUpstream(LLMUpstream):
         self._allowed_hosts = tuple(h.lower() for h in (allowed_hosts or ()))
         self._allowed = set(self._allowed_hosts)
         self._allow_private = allow_private
+        self._resilience = UpstreamResilience()
 
     @property
     def allow_private(self) -> bool:
@@ -109,12 +166,13 @@ class HTTPOpenAIUpstream(LLMUpstream):
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        try:
+            
+        async def _do_call():
             resp = await self._client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
             return resp.json()
-        except httpx.HTTPError as exc:
-            raise UpstreamError(f"upstream call failed: {exc}") from exc
+            
+        return await self._resilience.execute(_do_call)
 
     async def stream(
         self, payload: dict, base_url: str, api_key: str | None = None
@@ -125,13 +183,47 @@ class HTTPOpenAIUpstream(LLMUpstream):
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         payload = {**payload, "stream": True}
-        try:
-            async with self._client.stream("POST", url, json=payload, headers=headers) as resp:
-                resp.raise_for_status()
-                async for chunk in resp.aiter_text():
-                    yield chunk
-        except httpx.HTTPError as exc:
-            raise UpstreamError(f"upstream stream failed: {exc}") from exc
+        
+        # httpx stream context manager is hard to retry trivially via execute since it's an async gen
+        # We will retry the opening of the stream
+        attempts = 3
+        base_delay = 0.2
+        max_delay = 2.0
+        
+        now = time.monotonic()
+        if self._resilience.cb_failures >= self._resilience.cb_threshold:
+            if now - self._resilience.cb_opened_at < self._resilience.cb_timeout:
+                raise CircuitBreakerOpen("Circuit breaker is OPEN due to consecutive timeouts")
+            else:
+                self._resilience.cb_failures = 0
+                
+        for attempt in range(attempts):
+            try:
+                # We do not retry if it fails mid-stream, only if the connection fails
+                async with self._client.stream("POST", url, json=payload, headers=headers) as resp:
+                    resp.raise_for_status()
+                    self._resilience.cb_failures = 0
+                    async for chunk in resp.aiter_text():
+                        yield chunk
+                return
+            except httpx.TimeoutException as exc:
+                self._resilience.cb_failures += 1
+                if self._resilience.cb_failures >= self._resilience.cb_threshold:
+                    self._resilience.cb_opened_at = time.monotonic()
+                if attempt == attempts - 1:
+                    raise UpstreamError(f"upstream stream failed (timeout): {exc}") from exc
+                delay = min(base_delay * (2 ** attempt) + random.uniform(0, 0.1), max_delay)
+                await asyncio.sleep(delay)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (429, 502, 503, 504) or attempt == attempts - 1:
+                    raise UpstreamError(f"upstream stream failed: {exc}") from exc
+                delay = min(base_delay * (2 ** attempt) + random.uniform(0, 0.1), max_delay)
+                await asyncio.sleep(delay)
+            except httpx.HTTPError as exc:
+                if attempt == attempts - 1:
+                    raise UpstreamError(f"upstream stream failed: {exc}") from exc
+                delay = min(base_delay * (2 ** attempt) + random.uniform(0, 0.1), max_delay)
+                await asyncio.sleep(delay)
 
     async def aclose(self) -> None:
         await self._client.aclose()

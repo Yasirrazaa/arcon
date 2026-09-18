@@ -251,23 +251,62 @@ def create_app(
 
     @app.get("/readyz")
     def readyz() -> Any:
-        """Dependency-aware readiness: registry + audit must actually respond.
+        """Dependency-aware readiness: active health probes.
 
         Orchestrators must point readiness probes here. /healthz stays a pure
         liveness signal so a broken datastore cannot keep a bad pod in rotation.
         """
+        import time
+        from archon_core.registry.postgres import PostgresRegistry
+        
         checks: dict[str, Any] = {}
+        
+        # Registry
         try:
-            agents = registry.list_agents() if hasattr(registry, "list_agents") else []
-            checks["registry"] = {"ok": True, "agents": len(list(agents))}
+            if isinstance(registry, PostgresRegistry):
+                import psycopg
+                start = time.perf_counter()
+                conn = psycopg.connect(registry.dsn, autocommit=True, connect_timeout=1)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                conn.close()
+                checks["registry"] = {"ok": True, "ms": round((time.perf_counter() - start) * 1000, 2)}
+            else:
+                agents = registry.list_agents() if hasattr(registry, "list_agents") else []
+                checks["registry"] = {"ok": True, "agents": len(list(agents))}
         except Exception as exc:
             checks["registry"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            
+        # Redis via Rate Limiter
+        if rate_limiter is not None and getattr(rate_limiter, "shared", False):
+            try:
+                start = time.perf_counter()
+                client = getattr(rate_limiter, "_client", None)
+                if client:
+                    # set a strict timeout if not already set, but client has socket_timeout=2.0 by default in redis_store.
+                    # We can ping
+                    client.ping()
+                checks["redis"] = {"ok": True, "ms": round((time.perf_counter() - start) * 1000, 2)}
+            except Exception as exc:
+                checks["redis"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                
+        # Audit
         if audit is not None:
             try:
-                audit.query()
-                checks["audit"] = {"ok": True}
+                if hasattr(audit, "dsn") and "postgres" in audit.backend:
+                    import psycopg
+                    start = time.perf_counter()
+                    conn = psycopg.connect(audit.dsn, autocommit=True, connect_timeout=1)
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1")
+                    conn.close()
+                    checks["audit"] = {"ok": True, "ms": round((time.perf_counter() - start) * 1000, 2)}
+                else:
+                    audit.query()
+                    checks["audit"] = {"ok": True}
             except Exception as exc:
                 checks["audit"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                
         ready = all(check.get("ok") for check in checks.values()) if checks else True
         return JSONResponse(
             {"status": "ready" if ready else "degraded", "checks": checks},
