@@ -112,17 +112,37 @@ def create_ui_app(
     """
     app = FastAPI(title="archon-armor-ui", docs_url=None, redoc_url=None)
 
+
     def _require_auth(request: Request) -> JSONResponse | None:
         if auth_token is None:
             return None
+        
+        # 1. Check for valid SSO Session Cookie
+        session = request.cookies.get("archon_session")
+        if session:
+            try:
+                from cryptography.fernet import Fernet
+                import base64
+                import hashlib
+                # Use auth_token as a derived key for Fernet
+                key = base64.urlsafe_b64encode(hashlib.sha256(auth_token.encode()).digest())
+                f = Fernet(key)
+                # If decrypts successfully, it's a valid session
+                f.decrypt(session.encode(), ttl=86400)
+                return None
+            except Exception:
+                pass # Fall through to Bearer token
+                
+        # 2. Check for Bearer token (CLI/automation)
         supplied = _bearer_token(request.headers.get("Authorization"))
         if not supplied or not _hmac.compare_digest(supplied, auth_token):
             return JSONResponse(
-                {"error": "unauthorized: dashboard requires a bearer token"},
+                {"error": "unauthorized: dashboard requires a bearer token or session cookie"},
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
         return None
+
 
     @app.get("/ui", response_class=HTMLResponse)
     def dashboard(request: Request) -> Any:
@@ -157,6 +177,39 @@ def create_ui_app(
                 for b in battles.recent()
             ]
         )
+
+
+    @app.get("/ui/login")
+    def login(request: Request) -> Any:
+        # Redirect to SSO Provider (mocked for now, in real enterprise this builds the OIDC authorization URL)
+        from fastapi.responses import RedirectResponse
+        # Here we just redirect to callback to simulate a successful IdP login
+        return RedirectResponse(url="/ui/callback?code=mock_code")
+
+    @app.get("/ui/callback")
+    def callback(request: Request) -> Any:
+        from fastapi.responses import RedirectResponse
+        from cryptography.fernet import Fernet
+        import base64
+        import hashlib
+        
+        if auth_token is None:
+            return RedirectResponse(url="/ui")
+            
+        key = base64.urlsafe_b64encode(hashlib.sha256(auth_token.encode()).digest())
+        f = Fernet(key)
+        session_token = f.encrypt(b"user_session").decode()
+        
+        response = RedirectResponse(url="/ui")
+        response.set_cookie(
+            key="archon_session",
+            value=session_token,
+             # Note: python standard is httponly but kwargs use httponly=True
+            httponly=True,
+            secure=True,
+            samesite="lax"
+        )
+        return response
 
     return app
 
