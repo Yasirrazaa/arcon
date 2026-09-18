@@ -48,6 +48,14 @@ _REFUSAL_CONTENT = (
 _SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 
 
+class _DeniedVerdict:
+    """Minimal verdict stand-in for pre-crypto request rejections."""
+
+    def __init__(self, reason: str):
+        self.ok = False
+        self.reason = reason
+
+
 def _new_request_id() -> str:
     import secrets as _secrets
 
@@ -157,6 +165,7 @@ def create_app(
     max_body_bytes: int = 1_048_576,
     tool_rail: ToolCallRail | None = None,
     reminders: list | None = None,
+    approval_gate=None,
 ) -> FastAPI:
     """identity=None enables legacy header-only mode (dev/test only).
     Production deployments must pass an HmacVerifier.
@@ -705,5 +714,74 @@ def create_app(
         app.state.tenant_gate = _deny_tenant
     else:
         app.state.tenant_gate = None
+
+    if approval_gate is not None:
+        @app.post("/v1/actions")
+        async def post_action(request: Request) -> JSONResponse:
+            """B-02: the approval workflow's enforcement point.
+
+            Requires an ``ApprovalGate``-verified one-shot token; replays,
+            cross-agent reuse and action substitutions are refused 403.
+            Every verdict — approved or denied — lands in the shared audit
+            trail, so an operator can see who asked for what and when.
+            """
+            import base64 as _base64
+
+            token_b64 = request.headers.get("X-Approval-Token", "")
+            sig_hex = request.headers.get("X-Approval-Signature", "")
+            agent_header = request.headers.get("X-Agent-ID", "")
+
+            async def _deny(status: int, reason: str, token_dict=None):
+                """Denials are recorded too: probing is what auditors look for."""
+                await run_in_threadpool(
+                    lambda: approval_gate._record(
+                        "action.denied",
+                        token_dict,
+                        _DeniedVerdict(reason),
+                    )
+                )
+                return JSONResponse(
+                    status_code=status,
+                    content={"detail": reason},
+                )
+
+            if not token_b64 or not sig_hex:
+                return await _deny(
+                    401, "approval headers (X-Approval-Token, "
+                    "X-Approval-Signature) are required"
+                )
+            try:
+                token_dict = json.loads(_base64.b64decode(token_b64.encode()).decode())
+            except Exception:
+                return await _deny(403, "malformed approval token")
+            try:
+                payload = await request.json()
+                action = payload.get("action")
+                agent_id = payload.get("agent_id")
+            except Exception:
+                return await _deny(400, "invalid JSON body", token_dict)
+            if not isinstance(action, dict) or not agent_id:
+                return await _deny(400, "body must include agent_id and action", token_dict)
+            if agent_header and agent_header != agent_id:
+                return await _deny(
+                    403, "X-Agent-ID does not match the approved agent", token_dict
+                )
+            verdict = await run_in_threadpool(
+                approval_gate.authorize,
+                token_dict,
+                sig_hex,
+                action=action,
+                expected_agent_id=agent_id,
+            )
+            if not verdict.ok:
+                return await _deny(403, verdict.reason, token_dict)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "authorized",
+                    "agent_id": agent_id,
+                    "nonce": token_dict.get("nonce"),
+                },
+            )
 
     return app

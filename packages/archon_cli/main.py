@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -321,6 +322,43 @@ def _cmd_kill_switch(args) -> int:
         return 0
     result = ks.trigger(args.agent)
     print(_json.dumps(result.to_dict(), indent=2))
+    return 0
+
+
+def _cmd_approve(args) -> int:
+    """Phase 8b (B-02): mint a one-shot approval token for an agent action.
+
+    Emits ``{"token": <b64 json>, "signature": <hex>}`` on stdout so an
+    operator (or pipeline) can hand it to the agent, which presents it at
+    ``POST /v1/actions``.
+    """
+    from archon_core.security.approval import issue_approval
+
+    try:
+        with open(args.key, encoding="utf-8") as handle:
+            key_pem = handle.read()
+    except OSError as exc:
+        print(f"error: cannot read signing key {args.key}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        action = json.loads(args.action)
+    except json.JSONDecodeError as exc:
+        print(f"error: --action is not valid JSON ({exc})", file=sys.stderr)
+        return 2
+    if not isinstance(action, dict):
+        print("error: --action must be a JSON object", file=sys.stderr)
+        return 2
+    if args.ttl <= 0:
+        print("error: --ttl must be positive", file=sys.stderr)
+        return 2
+
+    token_dict, sig_hex = issue_approval(
+        key_pem, args.agent_id, action, ttl_seconds=args.ttl
+    )
+    token_b64 = base64.b64encode(
+        json.dumps(token_dict, separators=(",", ":")).encode()
+    ).decode()
+    print(json.dumps({"token": token_b64, "signature": sig_hex}, indent=2))
     return 0
 
 
@@ -689,6 +727,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--ci", action="store_true", help="chain: exit 1 when integrity is broken"
     )
     p_audit.set_defaults(func=_cmd_audit)
+
+    p_approve = sub.add_parser(
+        "approve",
+        help="mint a one-shot signed approval token for an agent action",
+    )
+    p_approve.add_argument("--key", required=True, help="ed25519 signing key PEM")
+    p_approve.add_argument("--agent-id", required=True)
+    p_approve.add_argument("--action", required=True, help="action JSON object")
+    p_approve.add_argument("--ttl", type=int, default=300, help="token lifetime seconds")
+    p_approve.set_defaults(func=_cmd_approve)
 
     return parser
 

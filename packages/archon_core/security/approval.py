@@ -141,3 +141,89 @@ def _verify_inner(signature_hex, token_dict, public_key_pem, action, now) -> Tok
         return TokenVerdict(ok=False, reason="action mismatch")
 
     return TokenVerdict(ok=True, reason="ok")
+
+
+class ApprovalGate:
+    """Phase 8b: the enforcement point for one-shot approvals (audit B-02).
+
+    ``verify_approval`` checked signature, expiry and action-hash but never
+    consumed the nonce, so the same token+signature could authorize N
+    identical actions for its whole TTL — "one-shot" in name only. This gate
+    wraps the same crypto and adds two things:
+
+    * single-use: the token's nonce is registered in a ``NonceStore`` (the
+      same SQLite/Redis-backed store the HMAC verifier uses, so a replay
+      against a different replica is also caught);
+    * agent binding: ``expected_agent_id`` pins the token to the caller.
+
+    The constructor is offline-only (no key parsing), so a bogus PEM fails at
+    ``authorize`` time as ``bad signature`` — never an exception.
+    """
+
+    def __init__(
+        self,
+        public_key_pem: str | None = None,
+        *,
+        nonce_store=None,
+        audit=None,
+        now=None,
+    ):
+        from archon_core.security.authn import NonceStore
+
+        self._public_key_pem = public_key_pem
+        self._nonces = nonce_store if nonce_store is not None else NonceStore()
+        self._audit = audit
+        self._now = now
+
+    @property
+    def audit(self):
+        """The audit trail the gate records into (``None`` in unit tests)."""
+        return self._audit
+
+    def authorize(
+        self,
+        token_dict,
+        signature_hex: str,
+        *,
+        action: dict,
+        expected_agent_id: str | None = None,
+    ) -> TokenVerdict:
+        verdict = verify_approval(
+            signature_hex,
+            token_dict,
+            self._public_key_pem,
+            action=action,
+            now=self._now() if callable(self._now) else self._now,
+        )
+        if not verdict.ok:
+            return verdict
+
+        if expected_agent_id is not None and token_dict["agent_id"] != expected_agent_id:
+            verdict = TokenVerdict(ok=False, reason="agent mismatch")
+            self._record("action.denied", token_dict, verdict)
+            return verdict
+
+        # Single-use: first presenter wins, second presentation is a replay.
+        if not self._nonces.register(token_dict["nonce"]):
+            verdict = TokenVerdict(ok=False, reason="replay: approval already consumed")
+            self._record("action.denied", token_dict, verdict)
+            return verdict
+
+        self._record("action.approved", token_dict, verdict)
+        return TokenVerdict(ok=True, reason="ok")
+
+    def _record(self, action: str, token_dict, verdict: TokenVerdict) -> None:
+        """Audit every verdict, approved or denied, when a trail is attached."""
+        if self._audit is None:
+            return
+        if isinstance(token_dict, dict):
+            agent_id = token_dict.get("agent_id")
+            details = {
+                "nonce": token_dict.get("nonce"),
+                "reason": verdict.reason,
+                "action_hash": token_dict.get("action_hash"),
+            }
+        else:
+            agent_id = None
+            details = {"reason": verdict.reason}
+        self._audit.append(action, agent_id, actor="approval-gate", details=details)
