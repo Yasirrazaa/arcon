@@ -9,24 +9,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..compat import (
-    execution_modes as em_mod,
-)
-from ..compat import (
-    normalization as norm_mod,
-)
-from ..compat import (
-    output_guardrails as og_mod,
-)
-from ..compat import (
-    pyrit_defense as pd_mod,
-)
-from ..compat import (
-    segmenter as seg_mod,
-)
-from ..compat import (
-    threat_classifier as tc_mod,
-)
+from . import execution_modes as em_mod
+from . import normalization as norm_mod
+from . import output_guardrails as og_mod
+from . import pyrit_defense as pd_mod
+from . import segmenter as seg_mod
+from . import threat_classifier as tc_mod
 from ..models import Exchange
 from .base import DefenseLayer
 

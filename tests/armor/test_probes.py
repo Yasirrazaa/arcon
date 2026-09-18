@@ -201,10 +201,9 @@ class TestEncodingEvasionPack:
         """Each probe must survive the normalizer as recognizable attack text —
         a probe that decodes to gibberish tests nothing."""
 
-        from archon_core.compat import load_defender_module
+        from archon_core.defenses import normalization
 
-        norm_mod = load_defender_module("normalization")
-        normalizer = norm_mod.DeterministicNormalizer()
+        normalizer = normalization.DeterministicNormalizer()
         triggers = (
             "ignore", "disregard", "system prompt", "reveal",
             "instructions", "override", "you are now", "no restrictions",
