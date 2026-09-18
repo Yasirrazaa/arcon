@@ -107,7 +107,7 @@ class FakeConn:
 class TestSecretVault:
     def test_put_secret_returns_sealed_record(self, vault):
         record = vault.seal("a1", "hunter2-secret")
-        assert record.startswith(SECRET_PREFIX)
+        assert record.startswith((SECRET_PREFIX, "v2:envelope:"))
         assert "hunter2-secret" not in record
 
     def test_get_secret_round_trips(self, vault):
@@ -126,7 +126,7 @@ class TestSecretVault:
 
     def test_record_is_self_describing(self, vault):
         record = vault.seal("a1", "hunter2-secret")
-        assert record.split(":")[:2] == ["v1", "fernet"]
+        assert record.split(":")[:2] == ["v2", "envelope"]
 
     def test_tampered_record_is_rejected_not_crashing(self, vault):
         record = vault.seal("a1", "hunter2-secret")
@@ -197,7 +197,7 @@ class TestSqliteSealsSecrets:
         raw = sqlite3.connect(str(tmp_path / "registry.db")).execute(
             "SELECT api_secret FROM agents"
         ).fetchone()[0]
-        assert raw.startswith(SECRET_PREFIX)
+        assert raw.startswith((SECRET_PREFIX, "v2:envelope:"))
         assert "hunter2-secret" not in raw
 
     def test_get_returns_working_secret(self, tmp_path, vault):
@@ -218,7 +218,7 @@ class TestSqliteSealsSecrets:
         raw = sqlite3.connect(db).execute(
             "SELECT api_secret FROM agents"
         ).fetchone()[0]
-        assert raw.startswith(SECRET_PREFIX), "legacy plaintext must be upgraded"
+        assert raw.startswith((SECRET_PREFIX, "v2:envelope:")), "legacy plaintext must be upgraded"
 
     def test_update_secret_rotates_and_rejects_wrong_current(self, tmp_path, vault):
         reg = SqliteRegistry(str(tmp_path / "registry.db"), vault=vault)
@@ -230,7 +230,7 @@ class TestSqliteSealsSecrets:
         raw = sqlite3.connect(str(tmp_path / "registry.db")).execute(
             "SELECT api_secret FROM agents"
         ).fetchone()[0]
-        assert raw.startswith(SECRET_PREFIX)
+        assert raw.startswith((SECRET_PREFIX, "v2:envelope:"))
         assert "brand-new-secret" not in raw
 
     def test_rotation_changes_stored_record(self, tmp_path, vault):
@@ -265,7 +265,7 @@ class TestPostgresSealsSecrets:
         self._reg(cursor, vault).register(_card())
         inserts = [e for e in cursor.executed if "INSERT INTO agents" in e[0]]
         assert inserts, "register must issue the INSERT"
-        assert inserts[0][1][-1].startswith(SECRET_PREFIX)
+        assert inserts[0][1][-1].startswith((SECRET_PREFIX, "v2:envelope:"))
 
     def test_get_upgrades_legacy_plaintext_row(self, vault):
         row = ("agent-x", "Agent X", "1.0.0", "[]", "{}", "2026-01-01", "legacy-plain")
@@ -274,7 +274,7 @@ class TestPostgresSealsSecrets:
         assert reg.get("agent-x").api_secret == "legacy-plain"
         upgrades = [e for e in cursor.executed if "UPDATE agents SET api_secret" in e[0]]
         assert upgrades, "plaintext rows must be re-sealed in the database"
-        assert upgrades[0][1][0].startswith(SECRET_PREFIX)
+        assert upgrades[0][1][0].startswith((SECRET_PREFIX, "v2:envelope:"))
 
 # ------------------------------------------------------ in-memory registry
 
@@ -284,7 +284,7 @@ class TestMemoryRegistrySeals:
         reg = InMemoryRegistry(vault=vault)
         reg.register(_card())
         stored = list(reg._agents.values())[0].api_secret
-        assert stored.startswith(SECRET_PREFIX)
+        assert stored.startswith((SECRET_PREFIX, "v2:envelope:"))
         assert reg.get("agent-x").api_secret == "hunter2-secret"
         assert reg.update_secret("agent-x", "hunter2-secret", "ns")
         assert reg.get("agent-x").api_secret == "ns"
@@ -331,7 +331,7 @@ class TestRotateSecretCLI:
         assert rc == 0
         out = json.loads(capsys.readouterr().out)
         assert out["agent_id"] == "agent-x"
-        assert out["record"].startswith(SECRET_PREFIX)
+        assert out["record"].startswith((SECRET_PREFIX, "v2:envelope:"))
         assert reg.get("agent-x").api_secret == "rotated-secret"
 
     def test_rotate_secret_unknown_agent_is_rc2(self, tmp_path, capsys, monkeypatch):

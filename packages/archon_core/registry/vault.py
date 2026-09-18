@@ -34,6 +34,28 @@ ENV_KEY = "ARCHON_SECRET_VAULT_KEY"
 ENV_KEYFILE = "ARCHON_SECRET_VAULT_KEYFILE"
 
 
+
+from abc import ABC, abstractmethod
+
+class KmsClient(ABC):
+    @abstractmethod
+    def encrypt(self, key_id: str, plaintext: bytes) -> bytes: ...
+    @abstractmethod
+    def decrypt(self, key_id: str, ciphertext: bytes) -> bytes: ...
+
+class LocalKmsClient(KmsClient):
+    """Development KMS client using a static local key as the KEK."""
+    def __init__(self, root_key: bytes):
+        self._fernet = Fernet(root_key)
+        
+    def encrypt(self, key_id: str, plaintext: bytes) -> bytes:
+        import base64
+        return base64.urlsafe_b64encode(self._fernet.encrypt(plaintext))
+        
+    def decrypt(self, key_id: str, ciphertext: bytes) -> bytes:
+        import base64
+        return self._fernet.decrypt(base64.urlsafe_b64decode(ciphertext))
+
 class SecretVault:
     """Encrypts agent secrets for storage; decryption requires the key."""
 
@@ -41,22 +63,41 @@ class SecretVault:
         self,
         key: bytes | str | None = None,
         keyfile: str | Path | None = None,
+        kms_client = None,
+        kms_key_id: str | None = None,
     ) -> None:
+        self._kms_client = kms_client
+        self._kms_key_id = kms_key_id or os.environ.get("ARCHON_KMS_KEY_ID", "default")
+        
+        # Legacy/fallback v1 initialization
         if key is not None:
-            self._fernet = Fernet(self._coerce_key(key))
+            k = self._coerce_key(key)
+            self._fernet = Fernet(k)
+            if not self._kms_client:
+                self._kms_client = LocalKmsClient(k)
         elif keyfile is not None:
-            self._fernet = Fernet(self._load_or_create_keyfile(Path(keyfile)))
+            k = self._load_or_create_keyfile(Path(keyfile))
+            self._fernet = Fernet(k)
+            if not self._kms_client:
+                self._kms_client = LocalKmsClient(k)
         else:
             env_key = os.environ.get(ENV_KEY, "")
             env_keyfile = os.environ.get(ENV_KEYFILE, "")
             if env_key:
-                self._fernet = Fernet(self._coerce_key(env_key))
+                k = self._coerce_key(env_key)
+                self._fernet = Fernet(k)
+                if not self._kms_client:
+                    self._kms_client = LocalKmsClient(k)
             elif env_keyfile:
-                self._fernet = Fernet(
-                    self._load_or_create_keyfile(Path(env_keyfile))
-                )
+                k = self._load_or_create_keyfile(Path(env_keyfile))
+                self._fernet = Fernet(k)
+                if not self._kms_client:
+                    self._kms_client = LocalKmsClient(k)
             else:
-                self._fernet = Fernet(Fernet.generate_key())
+                k = Fernet.generate_key()
+                self._fernet = Fernet(k)
+                if not self._kms_client:
+                    self._kms_client = LocalKmsClient(k)
 
     # -- construction helpers ------------------------------------------------
 
@@ -99,18 +140,48 @@ class SecretVault:
         """Encrypt ``secret`` into a storable self-describing record."""
         if not isinstance(secret, str) or not secret:
             raise ValueError("api_secret must be a non-empty string")
-        token = self._fernet.encrypt(secret.encode("utf-8"))
-        return f"{SECRET_PREFIX}{token.decode('utf-8')}"
+            
+        # V2 Envelope Encryption
+        # 1. Generate local ephemeral DEK
+        dek = Fernet.generate_key()
+        f = Fernet(dek)
+        
+        # 2. Encrypt the secret with DEK
+        token = f.encrypt(secret.encode("utf-8")).decode("utf-8")
+        
+        # 3. Encrypt the DEK with KEK (KMS)
+        encrypted_dek = self._kms_client.encrypt(self._kms_key_id, dek).decode("utf-8")
+        
+        return f"v2:envelope:{self._kms_key_id}:{encrypted_dek}:{token}"
 
     def open_secret(self, agent_id: str, record: str | None) -> str | None:
         """Decrypt a sealed record; None for tampered/garbage/foreign records."""
-        if not record or not record.startswith(SECRET_PREFIX):
+        if not record:
             return None
-        token = record[len(SECRET_PREFIX) :].encode("utf-8")
-        try:
-            return self._fernet.decrypt(token).decode("utf-8")
-        except (InvalidToken, UnicodeDecodeError):
-            return None
+            
+        parts = record.split(":")
+        if len(parts) >= 3 and parts[0] == "v1" and parts[1] == "fernet":
+            # Dual-version decryption: V1 fallback
+            token = parts[2].encode("utf-8")
+            try:
+                return self._fernet.decrypt(token).decode("utf-8")
+            except (InvalidToken, UnicodeDecodeError):
+                return None
+                
+        if len(parts) >= 5 and parts[0] == "v2" and parts[1] == "envelope":
+            # V2 Envelope Decryption
+            kms_key_id = parts[2]
+            encrypted_dek = parts[3].encode("utf-8")
+            token = parts[4].encode("utf-8")
+            
+            try:
+                dek = self._kms_client.decrypt(kms_key_id, encrypted_dek)
+                f = Fernet(dek)
+                return f.decrypt(token).decode("utf-8")
+            except Exception:
+                return None
+                
+        return None
 
     def verify(self, agent_id: str, secret: str, record: str | None) -> bool:
         """True when ``secret`` matches the sealed ``record`` for ``agent_id``."""
@@ -121,7 +192,7 @@ class SecretVault:
 
     def is_sealed(self, record: str | None) -> bool:
         """True when ``record`` is already a sealed vault record."""
-        return bool(record) and record.startswith(SECRET_PREFIX)
+        return bool(record) and (record.startswith(SECRET_PREFIX) or record.startswith("v2:envelope:"))
 
     # -- deployment defaults ---------------------------------------------------
 
