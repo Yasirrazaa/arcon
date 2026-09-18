@@ -20,7 +20,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from archon_core.audit import PostgresAuditTrail, SqliteAuditTrail
+from archon_core.audit import open_audit_trail
 from archon_core.observability.base import NullTracer, Tracer
 from archon_core.observability.jsonl import JsonlTracer
 from archon_core.observability.otel import build_tracer_from_env
@@ -179,11 +179,12 @@ def build_security_stack(
     # (the registry DSN) deliberately does NOT imply this — pointing the
     # registry at Postgres must not move audit rows as a surprise side
     # effect. Missing psycopg fails fast instead of silently keeping SQLite.
-    audit_dsn = E.get("ARCHON_AUDIT_DATABASE_URL", "")
-    if audit_dsn:
-        audit: SqliteAuditTrail | PostgresAuditTrail = PostgresAuditTrail(audit_dsn)
-    else:
-        audit = SqliteAuditTrail(pick(audit_path, "ARCHON_AUDIT_PATH", DEFAULT_AUDIT_PATH))
+    # Selection lives in archon_core.audit.open_audit_trail so the CLI
+    # governance commands cannot pick a different back end than the server.
+    audit = open_audit_trail(
+        path=pick(audit_path, "ARCHON_AUDIT_PATH", DEFAULT_AUDIT_PATH),
+        env=E,
+    )
     capacity, refill = _validated_rate_limit(E, rate_limit_capacity, rate_limit_refill)
 
     # Shared-state tier: Redis when configured (N replicas, ONE nonce namespace

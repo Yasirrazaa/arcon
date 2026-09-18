@@ -307,10 +307,13 @@ def _cmd_kill_switch(args) -> int:
     """Kill-switch drill: atomic revocation with measured MTTC."""
     import json as _json
 
-    from archon_core.audit import SqliteAuditTrail
+    from archon_core.audit import open_audit_trail
     from archon_core.security.killswitch import KillSwitch
 
-    audit = SqliteAuditTrail(args.store.replace(".db", "-audit.db"))
+    # Same back-end selection as the server: with ARCHON_AUDIT_DATABASE_URL
+    # the revocation evidence lands in the shared chained trail, not in a
+    # stray SQLite file beside the revocation store.
+    audit = open_audit_trail(args.store.replace(".db", "-audit.db"))
     ks = KillSwitch(store_path=args.store, audit=audit)
     if args.restore:
         removed = ks.restore(args.agent)
@@ -318,6 +321,56 @@ def _cmd_kill_switch(args) -> int:
         return 0
     result = ks.trigger(args.agent)
     print(_json.dumps(result.to_dict(), indent=2))
+    return 0
+
+
+def _cmd_audit(args) -> int:
+    """Audit-trail governance: export (WORM/SIEM), prune (retention),
+    erase (DSAR), chain (tamper verdict).
+
+    Deliberately an operator entrypoint rather than a library-only capability:
+    Phase 6b shipped export/retention/erasure with no way to invoke them, so a
+    DPO request or a retention window had no executable path.
+    """
+    import json as _json
+
+    from archon_core.audit import open_audit_trail
+
+    audit = open_audit_trail(args.audit_db or None)
+
+    if args.action == "export":
+        if not args.out:
+            print("error: --action export requires --out FILE", file=sys.stderr)
+            return 2
+        written = audit.export_jsonl(args.out)
+        print(f"exported {written} row(s) to {args.out}")
+        return 0
+
+    if args.action == "prune":
+        if not args.before:
+            print("error: --action prune requires --before ISO8601", file=sys.stderr)
+            return 2
+        removed = audit.prune(args.before, actor=args.actor)
+        print(f"pruned {removed} row(s) before {args.before}")
+        return 0
+
+    if args.action == "erase":
+        if not args.agent_id:
+            print("error: --action erase requires --agent-id ID", file=sys.stderr)
+            return 2
+        removed = audit.delete_agent_records(args.agent_id, actor=args.actor)
+        print(f"erased {removed} row(s) for {args.agent_id}")
+        return 0
+
+    # chain
+    verdict = {
+        "integrity": audit.verify_chain(),
+        "rows": audit.count() if hasattr(audit, "count") else 0,
+        "backend": getattr(audit, "backend", "unknown"),
+    }
+    print(_json.dumps(verdict, indent=None if args.ci else 2))
+    if args.ci and not verdict["integrity"]:
+        return 1
     return 0
 
 
@@ -614,6 +667,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_kill.add_argument("--agent", required=True)
     p_kill.add_argument("--restore", action="store_true", help="re-enable a revoked agent")
     p_kill.set_defaults(func=_cmd_kill_switch)
+
+    p_audit = sub.add_parser(
+        "audit",
+        help="audit-trail governance: export, prune (retention), erase (DSAR), chain",
+    )
+    p_audit.add_argument(
+        "--action", required=True, choices=["export", "prune", "erase", "chain"]
+    )
+    p_audit.add_argument(
+        "--audit-db",
+        default="",
+        help="SQLite audit path (default: ARCHON_AUDIT_PATH; ignored when "
+        "ARCHON_AUDIT_DATABASE_URL is set)",
+    )
+    p_audit.add_argument("--out", default="", help="export: JSONL destination")
+    p_audit.add_argument("--before", default="", help="prune: ISO-8601 cutoff")
+    p_audit.add_argument("--agent-id", default="", help="erase: agent whose rows are removed")
+    p_audit.add_argument("--actor", default="operator", help="actor recorded on retention events")
+    p_audit.add_argument(
+        "--ci", action="store_true", help="chain: exit 1 when integrity is broken"
+    )
+    p_audit.set_defaults(func=_cmd_audit)
 
     return parser
 

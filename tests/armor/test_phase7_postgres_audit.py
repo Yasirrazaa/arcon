@@ -154,7 +154,7 @@ class TestPostgresAuditContract:
         cursor = FakeCursor(
             script=[("rowcount", 2), ("all", tail), ("one", None), ("all", tail), ("one", None)]
         )
-        assert _trail(cursor).prune_before("2025-01-01T00:00:00+00:00") == 2
+        assert _trail(cursor).prune("2025-01-01T00:00:00+00:00") == 2
         assert any(
             "retention.pruned" in str(e[1])
             for e in cursor.executed if e[0].startswith("INSERT")
@@ -186,6 +186,7 @@ class TestStackSelection:
 
     def test_audit_database_url_selects_postgres(self, tmp_path, monkeypatch):
         from archon_armor import bootstrap as boot_mod
+        from archon_core import audit as audit_mod
         from archon_core.registry.memory import InMemoryRegistry
 
         env = self._env(tmp_path)
@@ -200,7 +201,9 @@ class TestStackSelection:
             def __init__(self, dsn):
                 created["dsn"] = dsn
 
-        monkeypatch.setattr(boot_mod, "PostgresAuditTrail", FakeTrail)
+        # Selection lives in archon_core.audit.open_audit_trail (Phase 8a), so
+        # patch the real construction point rather than the importer.
+        monkeypatch.setattr(audit_mod, "PostgresAuditTrail", FakeTrail)
         stack = boot_mod.build_security_stack(InMemoryRegistry(), env=dict(env))
         assert created["dsn"] == "postgresql://audit:pass@pg:5432/audit"
         assert isinstance(stack.audit, FakeTrail)

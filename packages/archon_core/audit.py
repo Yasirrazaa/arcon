@@ -30,6 +30,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 GENESIS_HASH = "0" * 64
 
@@ -93,6 +94,32 @@ def _migrate_chain_columns(conn: sqlite3.Connection) -> None:
             (previous, digest, row_id),
         )
         previous = digest
+
+
+def open_audit_trail(
+    path: str | None = None,
+    dsn: str | None = None,
+    env=None,
+) -> Any:
+    """Select the audit back end. THE one definition for every entrypoint.
+
+    ``ARCHON_AUDIT_DATABASE_URL`` (or an explicit ``dsn``) selects the shared
+    Postgres trail so N replicas write ONE chained evidence store. Anything
+    else uses SQLite at ``path`` / ``ARCHON_AUDIT_PATH`` / the module default.
+
+    Deliberately NOT derived from ``ARCHON_DATABASE_URL``: the registry DSN is
+    a different decision, and silently relocating customer evidence because
+    someone pointed the registry at Postgres is exactly the surprise this
+    helper exists to prevent.
+    """
+    import os as _os
+
+    E = _os.environ if env is None else env
+    target = dsn if dsn is not None else E.get("ARCHON_AUDIT_DATABASE_URL", "")
+    if target:
+        return PostgresAuditTrail(target)
+    resolved = path if path is not None else E.get("ARCHON_AUDIT_PATH", "archon_audit.db")
+    return SqliteAuditTrail(resolved)
 
 
 class SqliteAuditTrail:
@@ -483,7 +510,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
                 count += 1
         return count
 
-    def prune_before(self, before: str, actor: str = "retention") -> int:
+    def prune(self, before: str, actor: str = "retention") -> int:
         removed = self._run(
             "DELETE FROM audit_events WHERE ts < %s AND action NOT LIKE 'retention.%'",
             (before,),
