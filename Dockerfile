@@ -4,14 +4,15 @@ FROM python:3.12-slim AS base
 WORKDIR /app
 
 # Install the project (packages/* are declared as hatch build targets).
-# Extras: otel = OTLP/Cloud Trace span export; postgres = PostgresRegistry.
+# Extras: otel = OTLP/Cloud Trace span export; postgres = PostgresRegistry;
+# redis = Redis-backed shared nonce/rate-limit stores (multi-replica HA).
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY packages ./packages
 # AgentBeats defender modules loaded by archon_core.compat at runtime
 # (repo-relative in dev; resolved via cwd/sys.prefix in the container).
 COPY scenarios ./scenarios
-RUN pip install --no-cache-dir ".[otel,postgres]"
+RUN pip install --no-cache-dir ".[otel,postgres,redis]"
 
 # Non-root runtime user
 RUN useradd -m -u 10001 archon

@@ -84,6 +84,16 @@ spec:
             - name: ARCHON_RATE_LIMIT_DB
               value: {{ .Values.rateLimitDb | quote }}
             {{- end }}
+            {{- if .Values.redis.existingSecret }}
+            - name: ARCHON_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.existingSecret | quote }}
+                  key: {{ .Values.redis.secretKey | quote }}
+            {{- else if .Values.redis.url }}
+            - name: ARCHON_REDIS_URL
+              value: {{ .Values.redis.url | quote }}
+            {{- end }}
             {{- if .Values.databaseUrl }}
             - name: ARCHON_DATABASE_URL
               value: {{ .Values.databaseUrl | quote }}

@@ -100,6 +100,7 @@ class SecurityStack:
     audit: SqliteAuditTrail
     rate_limiter: TokenBucketRateLimiter
     tracer: Tracer
+    nonce_store: NonceStore | None = None
     kill_switch: Any | None = None
     tenant_store: Any | None = None
     metrics_token: str | None = None
@@ -172,15 +173,34 @@ def build_security_stack(
         )
 
     nonce_store = NonceStore(db_path=pick(nonce_db, "ARCHON_NONCE_DB") or None)
-    identity = HmacVerifier(registry, nonce_store=nonce_store) if signed else None
 
     audit = SqliteAuditTrail(pick(audit_path, "ARCHON_AUDIT_PATH", DEFAULT_AUDIT_PATH))
     capacity, refill = _validated_rate_limit(E, rate_limit_capacity, rate_limit_refill)
-    rate_limiter = TokenBucketRateLimiter(
-        capacity=capacity,
-        refill_per_second=refill,
-        db_path=pick(rate_limit_db, "ARCHON_RATE_LIMIT_DB") or None,
-    )
+
+    # Shared-state tier: Redis when configured (N replicas, ONE nonce namespace
+    # and ONE budget, no shared filesystem), else SQLite on a shared path, else
+    # per-process (single replica / dev only). Fails fast if the redis package
+    # is missing — a silent fallback would re-weaken multi-replica guarantees.
+    redis_url = E.get("ARCHON_REDIS_URL", "")
+    if redis_url:
+        from archon_core.security.redis_store import (
+            RedisNonceStore,
+            RedisRateLimiter,
+        )
+
+        nonce_store = RedisNonceStore(redis_url)
+        rate_limiter = RedisRateLimiter(redis_url, capacity=int(capacity))
+    else:
+        rate_limiter = TokenBucketRateLimiter(
+            capacity=capacity,
+            refill_per_second=refill,
+            db_path=pick(rate_limit_db, "ARCHON_RATE_LIMIT_DB") or None,
+        )
+
+    # Identity binds AFTER store selection: with ARCHON_REDIS_URL the HMAC
+    # verifier shares the Redis nonce namespace, so a replay is rejected by
+    # the replica that never saw it (see Phase 4c, 6d).
+    identity = HmacVerifier(registry, nonce_store=nonce_store) if signed else None
 
     base_tracer = build_tracer_from_env()
     if isinstance(base_tracer, NullTracer):
@@ -212,6 +232,7 @@ def build_security_stack(
         audit=audit,
         rate_limiter=rate_limiter,
         tracer=tracer,
+        nonce_store=nonce_store,
         kill_switch=kill_switch,
         tenant_store=tenant_store,
         metrics_token=pick(metrics_token, "ARCHON_METRICS_TOKEN") or None,

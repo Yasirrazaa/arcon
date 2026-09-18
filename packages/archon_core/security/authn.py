@@ -29,7 +29,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Any, Mapping
 
 from archon_core.registry.base import AgentNotFoundError, Registry
 
@@ -171,7 +171,7 @@ class HmacVerifier(IdentityVerifier):
         self,
         registry: Registry,
         tolerance_seconds: int = 300,
-        nonce_store: NonceStore | None = None,
+        nonce_store: NonceStore | Any | None = None,
     ):
         self._registry = registry
         self._tolerance = tolerance_seconds

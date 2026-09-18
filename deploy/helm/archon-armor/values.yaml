@@ -100,6 +100,16 @@ autoscaling:
   maxReplicas: 6
   targetCPUUtilizationPercentage: 80
 
+# Shared-state tier. When redis.url (or redis.existingSecret) is set the nonce
+# namespace and rate-limit budget live in Redis (N replicas, one
+# namespace/budget, no shared filesystem needed); requires the redis package
+# in the image (uv sync --extra redis). Leave both empty to use the SQLite
+# stores on /data (nonceDb/rateLimitDb).
+redis:
+  url: ""
+  existingSecret: ""      # name of a Secret holding the Redis URL ...
+  secretKey: "archon-redis-url"  # ... under this key (like the metrics-token secretRef)
+
 # Enforce HMAC-signed requests in server mode.
 requireSigned: "1"
 

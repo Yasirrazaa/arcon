@@ -50,6 +50,9 @@ otel = [
 postgres = [
     "psycopg[binary]>=3.3",
 ]
+redis = [
+    "redis>=5.0",
+]
 
 [tool.uv]
 package = true
