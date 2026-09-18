@@ -1,0 +1,40 @@
+name: Archon Security Gate
+description: 'Runs Archon agent security scans on Pull Requests'
+inputs:
+  registry:
+    description: 'Path to Archon SQLite registry containing agent definitions'
+    required: true
+  agent_id:
+    description: 'Agent ID to scan'
+    required: true
+  min_block_rate:
+    description: 'Minimum required security block rate (e.g. 0.95)'
+    required: false
+    default: '0.90'
+  decorate_pr:
+    description: 'Whether to post the security delta matrix to the PR'
+    required: false
+    default: 'true'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Archon Scan
+      run: |
+        archon scan --registry ${{ inputs.registry }} --agent ${{ inputs.agent_id }} --ci --min-block-rate ${{ inputs.min_block_rate }} > scan_results.json
+      shell: bash
+
+    - name: Decorate PR
+      if: ${{ inputs.decorate_pr == 'true' && github.event_name == 'pull_request' }}
+      uses: actions/github-script@v6
+      with:
+        script: |
+          const fs = require('fs');
+          const results = JSON.parse(fs.readFileSync('scan_results.json', 'utf8'));
+          const body = `### Archon Security Delta Matrix 🛡️\n\n- **Block Rate**: ${results.block_rate}\n- **Helpfulness**: ${results.helpfulness}\n- **Status**: ${results.passed ? '✅ Passed' : '❌ Failed'}`;
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: body
+          });

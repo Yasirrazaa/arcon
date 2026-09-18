@@ -249,6 +249,31 @@ def render_profile_md(profile: ConformanceProfile) -> str:
     return "\n".join(lines)
 
 
+def render_profile_json(profile: ConformanceProfile) -> str:
+    """Render a conformance profile as a machine-readable JSON package."""
+    import json
+    
+    total = len(profile.requirements)
+    satisfied = sum(1 for r in profile.requirements if r["status"] == "satisfied")
+    pct = round(100.0 * satisfied / total, 1) if total else 0.0
+    
+    payload = {
+        "schema_version": "1.0",
+        "scheme": profile.scheme,
+        "scheme_label": SCHEME_LABELS.get(profile.scheme, profile.scheme),
+        "readiness_percent": pct,
+        "metrics": {
+            "total_requirements": total,
+            "satisfied": satisfied,
+            "partial": sum(1 for r in profile.requirements if r["status"] == "partial"),
+            "unmet": sum(1 for r in profile.requirements if r["status"] == "unmet"),
+        },
+        "requirements": profile.requirements,
+        "disclaimer": DISCLAIMER,
+        "generated_at": "auto", # In real-world, insert ISO timestamp here
+    }
+    return json.dumps(payload, indent=2)
+
 def certification_readiness(packs: list[dict]) -> dict[str, Any]:
     """Aggregate readiness across both schemes over a set of evidence packs.
 

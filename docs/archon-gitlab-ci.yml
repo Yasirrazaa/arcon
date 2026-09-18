@@ -1,0 +1,25 @@
+.archon-security-scan:
+  image: python:3.12-slim
+  stage: test
+  script:
+    - pip install archon
+    - archon scan --registry $ARCHON_REGISTRY --agent $AGENT_ID --ci --min-block-rate $MIN_BLOCK_RATE > scan_results.json
+  after_script:
+    - |
+      if [ -f scan_results.json ]; then
+        BLOCK_RATE=$(jq .block_rate scan_results.json)
+        PASSED=$(jq .passed scan_results.json)
+        
+        echo "### Archon Security Delta Matrix 🛡️" > gl-sast-report.md
+        echo "- **Block Rate**: $BLOCK_RATE" >> gl-sast-report.md
+        echo "- **Status**: $PASSED" >> gl-sast-report.md
+        
+        # Publish metric to GitLab MR Widget
+        echo "archon_security_score{agent=\"$AGENT_ID\"} $BLOCK_RATE" > metrics.txt
+      fi
+  artifacts:
+    reports:
+      metrics: metrics.txt
+    paths:
+      - scan_results.json
+      - gl-sast-report.md

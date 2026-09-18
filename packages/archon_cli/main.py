@@ -73,6 +73,34 @@ def _cmd_rotate_secret(args) -> int:
     return 0
 
 
+
+def _cmd_bot(args) -> int:
+    import asyncio
+    from archon_core.registry.sqlite import SqliteRegistry
+    from archon_core.targets.capm import CapmDaemon
+    
+    registry = SqliteRegistry(args.registry)
+    daemon = CapmDaemon(
+        registry,
+        slack_webhook=args.slack_webhook,
+        interval=args.interval
+    )
+    
+    async def _run():
+        print("Starting CAPM Daemon (Continuous Agent Posture Management)...")
+        daemon.start()
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        except KeyboardInterrupt:
+            await daemon.stop()
+            
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        pass
+    return 0
+
 def _cmd_scan(args) -> int:
     if getattr(args, "config", ""):
         from archon_core.config import apply_config_to_args, load_scan_config
