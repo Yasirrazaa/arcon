@@ -35,6 +35,16 @@ CREATE TABLE IF NOT EXISTS agents (
     created_at    TEXT NOT NULL,
     api_secret    TEXT
 );
+
+ALTER TABLE agents ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation_agents ON agents;
+CREATE POLICY tenant_isolation_agents ON agents
+    USING (
+        current_setting('app.current_tenant_id', true) = '' OR
+        current_setting('app.current_tenant_id', true) IS NULL OR
+        agent_id IN (SELECT agent_id FROM agent_tenants WHERE tenant_id = current_setting('app.current_tenant_id', true))
+    );
+
 """
 
 _SELECT_COLS = "agent_id, name, version, capabilities, policy, created_at, api_secret"

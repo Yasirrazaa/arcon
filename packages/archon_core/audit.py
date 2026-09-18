@@ -351,6 +351,16 @@ CREATE TABLE IF NOT EXISTS audit_events (
     prev_hash   TEXT NOT NULL DEFAULT '0000000000000000000000000000000000000000000000000000000000000000',
     row_hash    TEXT NOT NULL DEFAULT ''
 );
+
+ALTER TABLE audit_events ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation_audit ON audit_events;
+CREATE POLICY tenant_isolation_audit ON audit_events
+    USING (
+        current_setting('app.current_tenant_id', true) = '' OR
+        current_setting('app.current_tenant_id', true) IS NULL OR
+        agent_id IN (SELECT agent_id FROM agent_tenants WHERE tenant_id = current_setting('app.current_tenant_id', true))
+    );
+
 """
 
     def __init__(self, dsn: str, connector=None):
