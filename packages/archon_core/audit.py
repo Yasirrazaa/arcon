@@ -9,6 +9,12 @@ ts | action | agent_id | actor | details)`` with the first row anchored at
 without external WORM storage. Ship rows to WORM storage / Cloud Audit Logs
 via the JSONL sink for scale; the chain remains the local integrity proof.
 
+PostgresAuditTrail (below) keeps the same chained contract on PostgreSQL:
+one shared evidence store for N replicas instead of one SQLite file per
+pod. Selected explicitly via ARCHON_AUDIT_DATABASE_URL — never implicitly
+from ARCHON_DATABASE_URL, so pointing the registry at Postgres does not
+move the evidence trail as a surprise side effect.
+
 Legacy databases created before the chain are migrated on open: the missing
 columns are added, existing rows are sealed from the oldest row forward
 (their content is unchanged — only the seal is computed), and new events
@@ -90,6 +96,8 @@ def _migrate_chain_columns(conn: sqlite3.Connection) -> None:
 
 
 class SqliteAuditTrail:
+    backend = "sqlite"
+
     def __init__(self, path: str = "archon_audit.db"):
         # check_same_thread=False + lock: the trail may be written from the
         # server's request threads while owned by the creating thread.
@@ -101,6 +109,11 @@ class SqliteAuditTrail:
         self._conn.execute(_SCHEMA)
         _migrate_chain_columns(self._conn)
         self._conn.commit()
+
+    def count(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()
+        return int(row[0])
 
     def append(
         self,
@@ -278,3 +291,224 @@ class SqliteAuditTrail:
                 return False
             previous = row_hash
         return True
+
+
+class PostgresAuditTrail:
+    """Agent audit evidence persisted in PostgreSQL via psycopg3.
+
+    Same hash-chained contract as SqliteAuditTrail (append/query/
+    verify_chain/export/prune/erase), one shared evidence store for N
+    replicas instead of one SQLite file per pod. Each operation uses a
+    short-lived connection from the injected ``connector`` (default: a real
+    psycopg connection, autocommit off — appends commit explicitly so the
+    tail lock and the insert share ONE transaction). Swap in a pool such as
+    ``psycopg_pool.ConnectionPool`` in production by passing a connector
+    that hands out pooled connections.
+
+    Selected by ``ARCHON_AUDIT_DATABASE_URL`` in the shared security stack
+    (archon_armor.bootstrap). Never selected implicitly from
+    ARCHON_DATABASE_URL: pointing the registry at Postgres must not move
+    the evidence trail as a surprise side effect.
+    """
+
+    backend = "postgres"
+
+    _DDL = """
+CREATE TABLE IF NOT EXISTS audit_events (
+    id          BIGSERIAL PRIMARY KEY,
+    ts          TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    agent_id    TEXT,
+    actor       TEXT NOT NULL DEFAULT 'system',
+    details     TEXT,
+    prev_hash   TEXT NOT NULL DEFAULT '0000000000000000000000000000000000000000000000000000000000000000',
+    row_hash    TEXT NOT NULL DEFAULT ''
+);
+"""
+
+    def __init__(self, dsn: str, connector=None):
+        self.dsn = dsn
+        self._connector = connector or self._default_connector
+        self._bootstrap()
+
+    def _default_connector(self):
+        try:
+            import psycopg
+        except ImportError as exc:
+            raise RuntimeError(
+                "ARCHON_AUDIT_DATABASE_URL requires the 'psycopg' package: "
+                "install it with `uv sync --extra postgres` (or pip install psycopg[binary])"
+            ) from exc
+        conn = psycopg.connect(self.dsn, connect_timeout=10)
+        conn.autocommit = False
+        return conn
+
+    def _run(self, sql, params=None, *, fetch=None, commit=False):
+        conn = self._connector()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                if fetch == "one":
+                    row = cur.fetchone()
+                elif fetch == "all":
+                    row = cur.fetchall()
+                elif fetch == "count":
+                    row = cur.rowcount
+                else:
+                    row = None
+            if commit:
+                conn.commit()
+            return row
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _bootstrap(self) -> None:
+        self._run(self._DDL, commit=True)
+
+    def append(
+        self,
+        action: str,
+        agent_id: str | None,
+        actor: str = "system",
+        details=None,
+        ts: str | None = None,
+    ) -> None:
+        from datetime import datetime, timezone
+
+        if isinstance(details, dict):
+            details_text: str | None = json.dumps(
+                details, sort_keys=True, separators=(",", ":")
+            )
+        elif details is None:
+            details_text = None
+        else:
+            details_text = str(details)
+        event_ts = ts or datetime.now(timezone.utc).isoformat()
+        # ONE transaction: the tail anchor row is locked (FOR UPDATE) before
+        # the insert, so two racing writers serialize instead of both sealing
+        # against the same prev_hash and forking the chain.
+        conn = self._connector()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT prev_hash, row_hash FROM audit_events ORDER BY id DESC "
+                    "LIMIT 1 FOR UPDATE"
+                )
+                tail_row = cur.fetchone()
+                tail = tail_row[1] if tail_row else GENESIS_HASH
+                previous = tail if tail else GENESIS_HASH
+                digest = _row_hash(
+                    previous, event_ts, action, agent_id, actor, details_text
+                )
+                cur.execute(
+                    "INSERT INTO audit_events "
+                    "(ts, action, agent_id, actor, details, prev_hash, row_hash) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                    (event_ts, action, agent_id, actor, details_text, previous, digest),
+                )
+                cur.fetchone()
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def count(self) -> int:
+        row = self._run("SELECT COUNT(*) FROM audit_events", fetch="one")
+        return int(row[0])
+
+    def query(self, action: str | None = None, agent_id: str | None = None) -> list[dict]:
+        sql = "SELECT ts, action, agent_id, actor, details FROM audit_events WHERE 1=1"
+        params: list = []
+        if action:
+            sql += " AND action = %s"
+            params.append(action)
+        if agent_id:
+            sql += " AND agent_id = %s"
+            params.append(agent_id)
+        sql += " ORDER BY id ASC"
+        rows = self._run(sql, params, fetch="all")
+        return [
+            {"ts": r[0], "action": r[1], "agent_id": r[2], "actor": r[3], "details": r[4]}
+            for r in rows
+        ]
+
+    def verify_chain(self) -> bool:
+        rows = self._run(
+            "SELECT ts, action, agent_id, actor, details, prev_hash, row_hash "
+            "FROM audit_events ORDER BY id ASC",
+            fetch="all",
+        )
+        previous = GENESIS_HASH
+        for ts, action, agent_id, actor, details, prev_hash, row_hash in rows:
+            if prev_hash != previous:
+                return False
+            if row_hash != _row_hash(prev_hash, ts, action, agent_id, actor, details):
+                return False
+            previous = row_hash
+        return True
+
+    def export_jsonl(self, path: str) -> int:
+        rows = self._run(
+            "SELECT ts, action, agent_id, actor, details, prev_hash, row_hash "
+            "FROM audit_events ORDER BY id ASC",
+            fetch="all",
+        )
+        count = 0
+        with open(path, "w", encoding="utf-8") as fh:
+            for ts, action, agent_id, actor, details, _prev, row_hash in rows:
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": ts,
+                            "action": action,
+                            "agent_id": agent_id,
+                            "actor": actor,
+                            "details": details,
+                            "row_hash": row_hash,
+                        }
+                    )
+                    + "\n"
+                )
+                count += 1
+        return count
+
+    def prune_before(self, before: str, actor: str = "retention") -> int:
+        removed = self._run(
+            "DELETE FROM audit_events WHERE ts < %s AND action NOT LIKE 'retention.%'",
+            (before,),
+            fetch="count",
+            commit=True,
+        )
+        if not removed:
+            return 0
+        self.append(
+            "retention.pruned", None, actor=actor,
+            details={"before": before, "pruned": removed},
+        )
+        return int(removed)
+
+    def delete_agent_records(self, agent_id: str, actor: str = "retention") -> int:
+        removed = self._run(
+            "DELETE FROM audit_events WHERE agent_id = %s AND action NOT LIKE 'retention.%'",
+            (agent_id,),
+            fetch="count",
+            commit=True,
+        )
+        if not removed:
+            return 0
+        self.append(
+            "retention.erased", None, actor=actor,
+            details={"agent_id": agent_id, "erased": removed},
+        )
+        return int(removed)

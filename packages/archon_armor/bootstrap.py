@@ -20,7 +20,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from archon_core.audit import SqliteAuditTrail
+from archon_core.audit import PostgresAuditTrail, SqliteAuditTrail
 from archon_core.observability.base import NullTracer, Tracer
 from archon_core.observability.jsonl import JsonlTracer
 from archon_core.observability.otel import build_tracer_from_env
@@ -97,7 +97,7 @@ class SecurityStack:
     """The security-critical wiring shared by the container and the CLI."""
 
     identity: IdentityVerifier | None
-    audit: SqliteAuditTrail
+    audit: Any  # SqliteAuditTrail | PostgresAuditTrail (same chained contract)
     rate_limiter: TokenBucketRateLimiter
     tracer: Tracer
     nonce_store: NonceStore | None = None
@@ -174,7 +174,16 @@ def build_security_stack(
 
     nonce_store = NonceStore(db_path=pick(nonce_db, "ARCHON_NONCE_DB") or None)
 
-    audit = SqliteAuditTrail(pick(audit_path, "ARCHON_AUDIT_PATH", DEFAULT_AUDIT_PATH))
+    # Explicit selection only: ARCHON_AUDIT_DATABASE_URL moves the evidence
+    # trail to one shared Postgres store for N replicas. ARCHON_DATABASE_URL
+    # (the registry DSN) deliberately does NOT imply this — pointing the
+    # registry at Postgres must not move audit rows as a surprise side
+    # effect. Missing psycopg fails fast instead of silently keeping SQLite.
+    audit_dsn = E.get("ARCHON_AUDIT_DATABASE_URL", "")
+    if audit_dsn:
+        audit: SqliteAuditTrail | PostgresAuditTrail = PostgresAuditTrail(audit_dsn)
+    else:
+        audit = SqliteAuditTrail(pick(audit_path, "ARCHON_AUDIT_PATH", DEFAULT_AUDIT_PATH))
     capacity, refill = _validated_rate_limit(E, rate_limit_capacity, rate_limit_refill)
 
     # Shared-state tier: Redis when configured (N replicas, ONE nonce namespace

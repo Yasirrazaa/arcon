@@ -73,3 +73,25 @@ class TestAuditChainEndpoint:
         r = client.get("/v1/audit/chain")
         assert r.status_code == 200
         assert r.json()["integrity"] is True
+
+    def test_endpoint_reports_real_backend(self):
+        """Phase 7: the endpoint must not hardcode "sqlite".
+
+        The regression: with a Postgres audit trail the endpoint still
+        reported ``backend: "sqlite"`` and probed SQLite internals
+        (``audit._lock``/``audit._conn``), so monitors mislabeled evidence
+        provenance. Backends expose a ``backend`` name plus ``count()``.
+        """
+
+        class _PgShapedAudit:
+            backend = "postgres"
+
+            def count(self):
+                return 7
+
+            def verify_chain(self):
+                return True
+
+        r = _app(audit=_PgShapedAudit()).get("/v1/audit/chain")
+        assert r.status_code == 200
+        assert r.json() == {"integrity": True, "rows": 7, "backend": "postgres"}

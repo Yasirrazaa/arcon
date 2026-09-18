@@ -98,6 +98,10 @@ spec:
             - name: ARCHON_DATABASE_URL
               value: {{ .Values.databaseUrl | quote }}
             {{- end }}
+            {{- if .Values.auditDatabaseUrl }}
+            - name: ARCHON_AUDIT_DATABASE_URL
+              value: {{ .Values.auditDatabaseUrl | quote }}
+            {{- end }}
             {{- if .Values.otelEndpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.otelEndpoint | quote }}

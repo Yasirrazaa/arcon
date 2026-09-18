@@ -5,9 +5,9 @@
 # unknown to the other) and two halves of the audit trail. To scale out:
 #   1. set databaseUrl (Postgres) so the agent registry is shared, and
 #   2. point nonceDb/rateLimitDb at a shared RWX volume (shared nonce namespace
-#      and ONE rate-limit budget instead of N). The audit trail is still
-#      per-pod SQLite, so expect one audit file per replica until the
-#      Postgres-backed audit trail lands.
+#      and ONE rate-limit budget instead of N), and
+#   3. set auditDatabaseUrl so every replica writes ONE hash-chained audit
+#      trail (otherwise each pod keeps its own SQLite audit file).
 # Without both, keep replicaCount at 1.
 replicaCount: 1
 
@@ -29,6 +29,12 @@ databaseUrl: ""
 registryDbPath: "/data/registry.db"
 auditPath: "/data/audit.db"
 spansJsonl: "/data/spans.jsonl"
+
+# Shared audit evidence (Phase 7). Set auditDatabaseUrl to keep ONE
+# hash-chained evidence trail for every replica in Postgres; leave empty to
+# keep the per-pod SQLite file on /data/audit.db. Independent of databaseUrl
+# on purpose: pointing the registry at Postgres does not move audit rows.
+auditDatabaseUrl: ""
 
 # Observability.
 otelExporter: "none"     # none | memory | otlp
