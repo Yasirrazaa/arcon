@@ -520,34 +520,87 @@ def create_app(
             if message.get("role") == "user":
                 message["content"] = exchange.content
                 break
-        result = await upstream.complete(forwarded, card.policy.upstream_base_url)
+        is_stream = payload.get("stream", False)
+        
+        if not is_stream:
+            result = await upstream.complete(forwarded, card.policy.upstream_base_url)
 
-        # --- 5. Response guardrails ---------------------------------------------------
-        try:
-            response_content = result["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            response_content = None
-        if response_content is not None:
-            out_exchange = Exchange(
-                content=user_content, response=response_content,
-                metadata=dict(exchange.metadata),
-            )
-            if card.policy.output_guardrails:
-                out_exchange = await OutputGuardrailLayer().process(out_exchange)
-                result["choices"][0]["message"]["content"] = out_exchange.response
-                result["archon_output_guardrails"] = out_exchange.metadata.get(
-                    "output_guardrails"
+            # --- 5. Response guardrails ---------------------------------------------------
+            try:
+                response_content = result["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                response_content = None
+            if response_content is not None:
+                out_exchange = Exchange(
+                    content=user_content, response=response_content,
+                    metadata=dict(exchange.metadata),
                 )
+                if card.policy.output_guardrails:
+                    out_exchange = await OutputGuardrailLayer().process(out_exchange)
+                    result["choices"][0]["message"]["content"] = out_exchange.response
+                    result["archon_output_guardrails"] = out_exchange.metadata.get(
+                        "output_guardrails"
+                    )
 
-        if audit is not None:
-            await run_in_threadpool(
-                audit.append, "request.allowed", card.agent_id, actor="armor"
-            )
-        result.setdefault("archon", {})
-        result["archon"].update({"blocked": False, "agent_id": card.agent_id})
-        if request_span is not None:
-            tracer.end_span(request_span, attributes={**blocked_attrs})
-        return JSONResponse(result)
+            if audit is not None:
+                await run_in_threadpool(
+                    audit.append, "request.allowed", card.agent_id, actor="armor"
+                )
+            result.setdefault("archon", {})
+            result["archon"].update({"blocked": False, "agent_id": card.agent_id})
+            if request_span is not None:
+                tracer.end_span(request_span, attributes={**blocked_attrs})
+            return JSONResponse(result)
+        else:
+            from fastapi.responses import StreamingResponse
+            from archon_armor.streaming import StreamScanner, stream_guard, StreamBlocked
+            import json as _json
+            
+            async def event_generator():
+                async def content_iterator():
+                    async for chunk in upstream.stream(forwarded, card.policy.upstream_base_url):
+                        for line in chunk.splitlines():
+                            if line.startswith("data: ") and line != "data: [DONE]":
+                                try:
+                                    data = _json.loads(line[6:])
+                                    delta = data["choices"][0].get("delta", {})
+                                    content = delta.get("content", "")
+                                    if content:
+                                        yield content
+                                except Exception:
+                                    pass
+
+                def sync_predicate(text: str) -> bool:
+                    if not card.policy.output_guardrails:
+                        return False
+                    from archon_core.defenses.output_guardrails import OutputGuardrails
+                    og = OutputGuardrails()
+                    return bool(og.detect_pii(text) or og.detect_unsafe_code(text))
+                
+                scanner = StreamScanner(sync_predicate)
+                
+                async for safe_text in stream_guard(content_iterator(), scanner):
+                    if isinstance(safe_text, StreamBlocked):
+                        yield f"data: {_json.dumps({'archon': {'blocked': True, 'reason': safe_text.reason}})}\n\n"
+                        break
+                    else:
+                        resp_chunk = {
+                            "id": "chatcmpl-stream",
+                            "object": "chat.completion.chunk",
+                            "model": forwarded.get("model", "unknown"),
+                            "choices": [{"index": 0, "delta": {"content": safe_text}}]
+                        }
+                        yield f"data: {_json.dumps(resp_chunk)}\n\n"
+                
+                yield "data: [DONE]\n\n"
+
+            if audit is not None:
+                await run_in_threadpool(
+                    audit.append, "request.allowed", card.agent_id, actor="armor"
+                )
+            if request_span is not None:
+                tracer.end_span(request_span, attributes={**blocked_attrs})
+            return StreamingResponse(event_generator(), media_type="text/event-stream")
 
     # ------------------------------------------------------------------
     # Battle/scan API: batch security probes against a registered agent

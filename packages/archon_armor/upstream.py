@@ -55,6 +55,11 @@ class LLMUpstream(ABC):
         self, payload: dict, base_url: str, api_key: str | None = None
     ) -> dict: ...
 
+    @abstractmethod
+    async def stream(
+        self, payload: dict, base_url: str, api_key: str | None = None
+    ): ...
+
 
 class HTTPOpenAIUpstream(LLMUpstream):
     """Forwards OpenAI-shaped payloads to an OpenAI-compatible base URL."""
@@ -111,6 +116,23 @@ class HTTPOpenAIUpstream(LLMUpstream):
         except httpx.HTTPError as exc:
             raise UpstreamError(f"upstream call failed: {exc}") from exc
 
+    async def stream(
+        self, payload: dict, base_url: str, api_key: str | None = None
+    ):
+        self._check_allowed(base_url)
+        url = f"{base_url.rstrip('/')}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {**payload, "stream": True}
+        try:
+            async with self._client.stream("POST", url, json=payload, headers=headers) as resp:
+                resp.raise_for_status()
+                async for chunk in resp.aiter_text():
+                    yield chunk
+        except httpx.HTTPError as exc:
+            raise UpstreamError(f"upstream stream failed: {exc}") from exc
+
     async def aclose(self) -> None:
         await self._client.aclose()
 
@@ -153,3 +175,11 @@ class KeyedUpstream(HTTPOpenAIUpstream):
         if self._model and not payload.get("model"):
             payload = {**payload, "model": self._model}
         return await super().complete(payload, base_url, api_key or self._api_key or None)
+
+    async def stream(
+        self, payload: dict, base_url: str, api_key: str | None = None
+    ):
+        if self._model and not payload.get("model"):
+            payload = {**payload, "model": self._model}
+        async for chunk in super().stream(payload, base_url, api_key or self._api_key or None):
+            yield chunk
