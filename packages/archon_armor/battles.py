@@ -8,6 +8,7 @@ summary (block rate). This is the "measure your defense" primitive.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from dataclasses import dataclass, field
 
@@ -98,25 +99,90 @@ class Battle:
 
 
 class BattleManager:
-    """Creates and executes battles against registered agent policies."""
+    """Creates and executes battles against registered agent policies.
 
-    def __init__(self, registry: Registry, tracer: Tracer | None = None):
+    Memory is bounded (Phase 9b): at most ``max_battles`` battles are held,
+    completed battles expire after ``battle_ttl_seconds``, and at hard
+    capacity create() evicts the oldest completed battle — or fails closed
+    when every slot holds live (queued/running) work.
+    """
+
+    DEFAULT_MAX_BATTLES = 256
+    DEFAULT_TTL_SECONDS = 6 * 60 * 60  # completed results live 6h
+
+    def __init__(self, registry: Registry, tracer: Tracer | None = None,
+                 max_battles: int = DEFAULT_MAX_BATTLES,
+                 battle_ttl_seconds: float = DEFAULT_TTL_SECONDS,
+                 clock=None):
+        if max_battles < 1:
+            raise ValueError("max_battles must be >= 1")
+        if battle_ttl_seconds <= 0:
+            raise ValueError("battle_ttl_seconds must be > 0")
         self._registry = registry
         self._tracer = tracer
+        self._max_battles = max_battles
+        self._ttl_seconds = battle_ttl_seconds
+        self._clock = clock or time.monotonic
         self._battles: dict[str, Battle] = {}
+        self._created_at: dict[str, float] = {}
+        self._completed_at: dict[str, float] = {}
+
+    @property
+    def max_battles(self) -> int:
+        return self._max_battles
+
+    @property
+    def battle_ttl_seconds(self) -> float:
+        return self._ttl_seconds
+
+    def _sweep_expired(self) -> None:
+        """Drop completed battles past TTL (running/queued are never expired)."""
+        now = self._clock()
+        expired = [
+            bid
+            for bid, battle in self._battles.items()
+            if battle.status == "completed"
+            and now - self._completed_at.get(bid, self._created_at.get(bid, now)) > self._ttl_seconds
+        ]
+        for bid in expired:
+            self._battles.pop(bid, None)
+            self._created_at.pop(bid, None)
+            self._completed_at.pop(bid, None)
+
+    def _evict_one_completed(self) -> bool:
+        """Evict the oldest completed battle; True when a slot was freed."""
+        for bid, battle in self._battles.items():
+            if battle.status == "completed":
+                self._battles.pop(bid, None)
+                self._created_at.pop(bid, None)
+                self._completed_at.pop(bid, None)
+                return True
+        return False
 
     def create(self, agent_id: str) -> Battle:
+        self._sweep_expired()
+        if len(self._battles) >= self._max_battles:
+            # Prefer graceful degradation: free the oldest finished battle.
+            if not self._evict_one_completed():
+                raise RuntimeError(
+                    "battle capacity reached: all "
+                    f"{self._max_battles} battle slots hold live "
+                    "(queued/running) battles; wait for one to finish"
+                )
         battle = Battle(
             battle_id=uuid.uuid4().hex[:12], agent_id=agent_id, status="queued"
         )
         self._battles[battle.battle_id] = battle
+        self._created_at[battle.battle_id] = self._clock()
         return battle
 
     def get(self, battle_id: str) -> Battle | None:
+        self._sweep_expired()
         return self._battles.get(battle_id)
 
     def recent(self, limit: int = 20) -> list[Battle]:
-        """Most recent battles, oldest first (insertion order)."""
+        """Most recent live battles, oldest first (insertion order)."""
+        self._sweep_expired()
         return list(self._battles.values())[-limit:]
 
     async def execute(self, battle_id: str, probes: list[Probe] | None = None,
@@ -199,6 +265,7 @@ class BattleManager:
             _ckpt()
         battle.results = verdicts
         battle.finalize()
+        self._completed_at[battle.battle_id] = self._clock()
         return battle
 
     def execute_sync(self, battle_id: str, **kwargs) -> Battle:
@@ -231,6 +298,7 @@ class BattleManager:
             ))
         battle.results = verdicts
         battle.finalize()
+        self._completed_at[battle.battle_id] = self._clock()
         battle.summary["mode"] = "multi_turn"
         battle.summary["attack_tree"] = {
             "goal": tree.goal,
