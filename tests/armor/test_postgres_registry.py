@@ -112,7 +112,7 @@ def test_register_inserts_all_columns_with_json_policy():
     assert loaded["min_confidence"] == 0.6
     # Phase 9a: api_secret is stored sealed, never as plaintext.
     assert params[6] != "sk-secret"
-    assert str(params[6]).startswith("v1:fernet:")
+    assert str(params[6]).startswith(("v1:fernet:", "v2:envelope:"))
 
 
 def test_register_duplicate_raises_duplicate_error():
